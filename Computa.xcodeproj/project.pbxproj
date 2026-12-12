@@ -18,6 +18,7 @@
 		8C27D2169849ED31A7C2FE78 /* Telemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09D0682A909B728B9BC26DA7 /* Telemetry.swift */; };
 		8FB38202555EE6FE396E5E56 /* AudioCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FB1C95E5C3A72E162D414E4 /* AudioCapture.swift */; };
 		AC87475F59529DB13539DAD1 /* module.modulemap in CopyFiles */ = {isa = PBXBuildFile; fileRef = 3981599795410912C0B884B9 /* module.modulemap */; };
+		ACAC68E180DE19634719A23B /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4610FACCF2F69F283306B345 /* HistoryView.swift */; };
 		C3F1FAE4F64387755E7AAFC5 /* StreamingTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85B003384A3304C3FEC15375 /* StreamingTranscriber.swift */; };
 		E81FBAA2D949EA6E045AF89B /* Overlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9F764A26409E45598F9D853 /* Overlay.swift */; };
 		F028EFE58382219B3A236D20 /* ComputaApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6D29712628D1D562CEFD262 /* ComputaApp.swift */; };
@@ -54,6 +55,7 @@
 		376D22EF791048E2DEB2F683 /* TranscriptHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptHistory.swift; sourceTree = "<group>"; };
 		3981599795410912C0B884B9 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = module.modulemap; sourceTree = "<group>"; };
 		3E50993135C61B9D74B6263F /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		4610FACCF2F69F283306B345 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
 		47BE0AAF16DB1F54D70E5313 /* Computa.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Computa.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		52C40328FEB1159DE0607E28 /* Hotkey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hotkey.swift; sourceTree = "<group>"; };
 		5FB1C95E5C3A72E162D414E4 /* AudioCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCapture.swift; sourceTree = "<group>"; };
@@ -188,6 +190,7 @@
 			isa = PBXGroup;
 			children = (
 				E6D29712628D1D562CEFD262 /* ComputaApp.swift */,
+				4610FACCF2F69F283306B345 /* HistoryView.swift */,
 				3E50993135C61B9D74B6263F /* SettingsView.swift */,
 			);
 			path = App;
@@ -304,6 +307,7 @@
 				F028EFE58382219B3A236D20 /* ComputaApp.swift in Sources */,
 				1CFF62E72EE6393E56D2B498 /* Focus.swift in Sources */,
 				41FB40A41F19F492F7633FF4 /* GeminiTranscriber.swift in Sources */,
+				ACAC68E180DE19634719A23B /* HistoryView.swift in Sources */,
 				F1437559979920FF6050921D /* Hotkey.swift in Sources */,
 				4445425E8645B448D55F1CAE /* Inserter.swift in Sources */,
 				E81FBAA2D949EA6E045AF89B /* Overlay.swift in Sources */,

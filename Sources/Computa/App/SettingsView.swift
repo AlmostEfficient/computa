@@ -1,43 +1,143 @@
 import SwiftUI
 
-/// The main window: what Computa can do right now, which hotkey it listens for,
-/// and a live feed of every key event the tap sees.
-struct SettingsView: View {
-    let model: AppModel
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider()
-            HStack(alignment: .top, spacing: 0) {
-                VStack(alignment: .leading, spacing: 20) {
-                    hotkeySection
-                    dictationSection
-                    permissionsSection
-                    testSection
-                }
-                .padding(20)
-                .frame(width: 340, alignment: .topLeading)
-                Divider()
-                KeyFeed(model: model)
-                    .frame(width: 380)
-            }
+enum AppPage: String, CaseIterable {
+    case history = "History"
+    case dictation = "Dictation"
+    case visualizer = "Visualizer"
+    case permissions = "Permissions"
+    case diagnostics = "Diagnostics"
+
+    var icon: String {
+        switch self {
+        case .history: "clock.arrow.circlepath"
+        case .dictation: "mic"
+        case .visualizer: "waveform"
+        case .permissions: "lock.shield"
+        case .diagnostics: "stethoscope"
         }
-        .frame(height: 720)
-        .onAppear { NSApp.activate() }
-        .onDisappear { model.keyFeedEnabled = false }
+    }
+}
+
+struct SettingsView: View {
+    @Bindable var model: AppModel
+    @AppStorage("visualizerStyle") private var style = VisualizerStyle.midnight
+    private var needsSetup: Bool {
+        !model.micGranted || !model.accessibilityGranted || !model.inputMonitoringGranted || model.setupFailed
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Circle().fill(model.recording ? Color.pink : model.ready ? Color.green : Color.orange).frame(width: 8, height: 8)
-            Text(model.status).font(.system(size: 13, weight: .medium)).lineLimit(2)
-            Spacer()
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 9) {
+                    Image(systemName: "waveform").font(.title3.bold()).foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 9))
+                    Text("Computa").font(.system(size: 19, weight: .bold, design: .rounded))
+                }.padding(.leading, 16).padding(.top, 20)
+                List(selection: $model.page) {
+                    ForEach(AppPage.allCases, id: \.self) { page in
+                        HStack {
+                            Label(page.rawValue, systemImage: page.icon)
+                            Spacer()
+                            if page == .permissions && needsSetup {
+                                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                            }
+                        }.padding(.vertical, 5).tag(page)
+                    }
+                }.listStyle(.sidebar).scrollContentBackground(.hidden)
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(model.hotkeyName, systemImage: "keyboard").font(.headline)
+                    Text(model.toggleMode ? "Press to start or stop" : "Hold to dictate")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if needsSetup {
+                        Button("Review permissions") { model.page = .permissions }
+                    }
+                }.padding(16)
+            }.frame(width: 198).background(.regularMaterial)
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(model.page.rawValue).font(.system(size: 24, weight: .bold, design: .rounded))
+                    Spacer()
+                    if model.busy { Button("Cancel Dictation") { model.cancel() } }
+                }.padding(.horizontal, 24).padding(.vertical, 20)
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                Divider()
+                HStack(spacing: 8) {
+                    Circle().fill(model.recording ? Color.pink : model.ready ? .green : .orange)
+                        .frame(width: 7, height: 7)
+                    Text(model.status).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                }.padding(.horizontal, 24).padding(.vertical, 12)
+            }
+            .background(Color(nsColor: .controlBackgroundColor))
         }
-        .padding(.horizontal, 20).padding(.vertical, 14)
+        .frame(minWidth: 740, minHeight: 520)
+        .tint(.teal)
+        .onAppear { NSApp.activate(); model.refreshPermissions() }
+        .onDisappear { stopDebugging() }
+        .onChange(of: model.page) { stopDebugging() }
+    }
+
+    private func stopDebugging() {
+        model.keyFeedEnabled = false
+        if model.recordingHotkey { model.cancelHotkeyChange() }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch model.page {
+        case .history: HistoryView(model: model)
+        case .diagnostics:
+            VStack(spacing: 16) {
+                testSection.padding(.horizontal, 24)
+                KeyFeed(model: model)
+            }
+        default:
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if model.page == .dictation {
+                        hotkeySection
+                        dictationSection
+                    } else if model.page == .permissions {
+                        permissionsSection
+                    } else {
+                        visualizers
+                    }
+                }.padding(.horizontal, 24).padding(.bottom, 24)
+            }
+        }
+    }
+
+    private var visualizers: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Choose how Computa looks while you speak.").foregroundStyle(.secondary)
+            ForEach(VisualizerStyle.allCases, id: \.self) { option in
+                Button {
+                    style = option
+                } label: {
+                    HStack(spacing: 16) {
+                        Visualizer(style: option, history: [0.8, 0.58, 0.95, 0.52, 0.34, 0.75, 0.64, 0.3, 0.13, 0.53, 0.35, 0.12,
+                                                           0.36, 0.7, 0.86, 0.6, 0.36, 0.26, 0.67, 0.9, 0.55, 0.3, 0.12, 0.1])
+                            .shadow(color: .black.opacity(0.12), radius: 5, y: 3)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(option.rawValue).font(.headline)
+                            Text(option.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: style == option ? "checkmark.circle.fill" : "circle")
+                            .font(.title3).foregroundStyle(style == option ? Color.teal : .secondary)
+                    }
+                    .padding(16).frame(minHeight: 96)
+                    .background(Color.teal.opacity(style == option ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(style == option ? Color.teal : .secondary.opacity(0.2)))
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(option.rawValue)
+                    .accessibilityAddTraits(style == option ? .isSelected : [])
+            }
+        }
     }
 
     private var hotkeySection: some View {
-        Section2("Push-to-talk hotkey") {
+        SettingsGroup("Keyboard shortcut") {
             HStack {
                 Text(model.recordingHotkey ? "Press keys…" : model.hotkeyName)
                     .font(.system(size: 20, weight: .semibold, design: .rounded))
@@ -47,7 +147,7 @@ struct SettingsView: View {
                 if model.recordingHotkey {
                     Button("Cancel") { model.cancelHotkeyChange() }
                 } else {
-                    Button("Record…") { model.changeHotkey() }.keyboardShortcut(.defaultAction)
+                    Button("Change…") { model.changeHotkey() }
                 }
             }
             Picker("", selection: Binding(get: { model.toggleMode }, set: { model.toggleMode = $0 })) {
@@ -60,7 +160,7 @@ struct SettingsView: View {
                  : model.toggleMode ? "Press once to start, press again to stop and insert." : "Hold it to dictate, release to insert.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 6) {
-                Text("Presets:").font(.caption).foregroundStyle(.secondary)
+                Text("Presets").font(.caption).foregroundStyle(.secondary)
                 Button("⌃⇧ Page Down") { model.setHotkey(.ctrlShiftPageDown) }
                 Button("Right ⌥") { model.setHotkey(.rightOption) }
                 Button("Fn") { model.setHotkey(HotkeyBinding(keyCode: 63, modifiers: 0, isModifier: true)) }
@@ -70,12 +170,12 @@ struct SettingsView: View {
     }
 
     private var dictationSection: some View {
-        Section2("Dictation") {
+        SettingsGroup("Microphone and vocabulary") {
             Toggle(isOn: Binding(get: { model.warmMic }, set: { model.warmMic = $0 })) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Keep mic warm for 30 s").font(.system(size: 12, weight: .medium))
                     Text("Back-to-back dictations keep their first word. The orange mic dot stays on meanwhile.")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             }
             .toggleStyle(.switch).controlSize(.small)
@@ -92,7 +192,7 @@ struct SettingsView: View {
     }
 
     private var permissionsSection: some View {
-        Section2("Permissions") {
+        SettingsGroup("System access") {
             PermissionRow(title: "Microphone", detail: "To hear you", granted: model.micGranted) { model.requestMicrophone() }
             PermissionRow(title: "Input Monitoring", detail: "To see the hotkey", granted: model.inputMonitoringGranted) { model.requestInputMonitoring() }
             PermissionRow(title: "Accessibility", detail: "To type text and block the hotkey from apps", granted: model.accessibilityGranted) { model.requestAccessibility() }
@@ -108,7 +208,7 @@ struct SettingsView: View {
     }
 
     private var testSection: some View {
-        Section2("Test") {
+        SettingsGroup("Test dictation") {
             HStack {
                 Button(model.recording ? "Stop" : "Start dictation") { model.recording ? model.keyUp(nil) : model.keyDown(nil) }
                     .disabled(!model.ready)
@@ -121,15 +221,17 @@ struct SettingsView: View {
     }
 }
 
-private struct Section2<Content: View>: View {
+private struct SettingsGroup<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
     init(_ title: String, @ViewBuilder content: () -> Content) { self.title = title; self.content = content() }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            Text(title).font(.headline).padding(.bottom, 4)
             content
         }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -141,7 +243,7 @@ private struct PermissionRow: View {
             Image(systemName: granted ? "checkmark.circle.fill" : "xmark.circle.fill").foregroundStyle(granted ? .green : .red)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(.system(size: 12, weight: .medium))
-                Text(detail).font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Spacer()
             if !granted { Button("Grant") { action() }.controlSize(.small) }

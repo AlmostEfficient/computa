@@ -7,7 +7,7 @@ import SwiftUI
     enum Phase { case listening, transcribing }
     var phase = Phase.listening
     /// Newest level first; drawn as a ripple from the centre bar outwards.
-    var history = [Float](repeating: 0, count: 5)
+    var history = [Float](repeating: 0, count: 24)
     var onCancel: () -> Void = {}
     private var smoothed: Float = 0
     func push(_ level: Float) {
@@ -26,7 +26,7 @@ private final class OverlayPanel: NSPanel {
 @MainActor final class OverlayController {
     let model = OverlayModel()
     private let panel: OverlayPanel
-    private static let size = NSSize(width: 196, height: 44)
+    private static let size = NSSize(width: 216, height: 48)
     private var hiding = false
 
     init() {
@@ -75,69 +75,131 @@ private final class OverlayPanel: NSPanel {
     }
 }
 
-private enum Palette {
-    static let fill = Color(red: 0.035, green: 0.035, blue: 0.043)
-    static let stroke = Color.white.opacity(0.09)
-    static let accent = Color(red: 0.96, green: 0.62, blue: 0.80)
-    static let barIdle = Color.white.opacity(0.18)
-    static let barLive = Color.white.opacity(0.55)
+enum VisualizerStyle: String, CaseIterable {
+    case midnight = "Midnight"
+    case bloom = "Bloom"
+    case mist = "Mist"
+
+    var detail: String {
+        switch self {
+        case .midnight: "A mint waveform on charcoal"
+        case .bloom: "A flowing ribbon in rose and violet"
+        case .mist: "A quiet trail of dots on pearl"
+        }
+    }
+
+    var colors: [Color] {
+        switch self {
+        case .midnight: [.mint, Color(red: 0.65, green: 1, blue: 0.86), .cyan]
+        case .bloom: [Color(red: 1, green: 0.64, blue: 0.76), .pink, .purple]
+        case .mist: [.indigo, .blue, .teal]
+        }
+    }
 }
 
 private struct OverlayView: View {
     let model: OverlayModel
+    @AppStorage("visualizerStyle") private var style = VisualizerStyle.midnight
+
     var body: some View {
-        HStack(spacing: 0) {
-            Image(systemName: model.phase == .listening ? "ear" : "ellipsis")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Palette.accent)
-                .frame(width: 28)
-            Spacer(minLength: 0)
-            Meter(history: model.history, active: model.phase == .listening)
-            Spacer(minLength: 0)
-            CancelButton(action: model.onCancel)
-        }
-        .padding(.horizontal, 8)
-        .frame(width: 196, height: 44)
-        .background(Capsule().fill(Palette.fill))
-        .overlay(Capsule().strokeBorder(Palette.stroke, lineWidth: 1))
-        .transaction { $0.animation = nil }   // state changes snap; only the window fade animates
+        Visualizer(style: style, history: model.history, listening: model.phase == .listening,
+                   cancel: model.onCancel)
     }
 }
 
-private struct Meter: View {
+struct Visualizer: View {
+    let style: VisualizerStyle
     let history: [Float]
-    let active: Bool
-    private let shape: [Float] = [0.55, 0.75, 0.9, 1.0, 0.9, 0.75, 0.55, 0.45, 0.4]
-    var body: some View {
-        HStack(alignment: .center, spacing: 3) {
-            ForEach(0..<9, id: \.self) { i in
-                // Centre bar = newest level; neighbours carry older ones outwards.
-                let age = min(abs(i - 4), history.count - 1)
-                let level = active ? history[age] * shape[i] : 0
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(level > 0.08 ? Palette.barLive : Palette.barIdle)
-                    .frame(width: 5, height: CGFloat(5 + level * 15))
-            }
-        }
-        .frame(height: 20)
-    }
-}
+    var listening = true
+    var cancel: (() -> Void)?
+    @State private var hovering = false
 
-private struct CancelButton: View {
-    let action: () -> Void
-    @State private var hover = false
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                Circle().fill(Palette.accent.opacity(hover ? 0.28 : 0.14))
-                Circle().strokeBorder(Palette.accent.opacity(0.55), lineWidth: 1.5)
-                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Palette.accent)
-            }
-            .frame(width: 26, height: 26)
-            .contentShape(Circle())
+    private var ink: Color { style == .mist ? .black : .white }
+    private var surface: Color {
+        switch style {
+        case .midnight: Color(red: 0.065, green: 0.085, blue: 0.11)
+        case .bloom: Color(red: 0.17, green: 0.075, blue: 0.16)
+        case .mist: Color(red: 0.97, green: 0.98, blue: 1)
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .help("Cancel dictation")
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: listening ? "mic.fill" : "text.alignleft")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(style.colors[0])
+                .frame(width: 28, height: 28)
+                .background(style.colors[0].opacity(0.13), in: Circle())
+                .accessibilityLabel(listening ? "Listening" : "Transcribing")
+            Group {
+                if listening {
+                    wave
+                } else {
+                    Text("Transcribing…").font(.system(size: 13, weight: .medium))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            if let cancel {
+                Button(action: cancel) { closeIcon }
+                    .buttonStyle(.plain)
+                    .onHover { hovering = $0 }
+                    .help("Cancel dictation")
+                    .accessibilityLabel("Cancel dictation")
+            } else { closeIcon }
+        }
+        .foregroundStyle(ink.opacity(0.9))
+        .padding(.horizontal, 10)
+        .frame(width: 216, height: 48)
+        .background(LinearGradient(colors: [style.colors[0].opacity(0.09), .clear],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+        .background(surface)
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(ink.opacity(0.13)))
+    }
+
+    private var closeIcon: some View {
+        Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+            .frame(width: 28, height: 28)
+            .background(ink.opacity(hovering ? 0.2 : 0.08), in: Circle())
+            .contentShape(Circle())
+    }
+
+    private var wave: some View {
+        Canvas { context, size in
+            let mid = size.height / 2
+            let paint = GraphicsContext.Shading.linearGradient(Gradient(colors: style.colors),
+                startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0))
+            var path = Path()
+            for index in 0...22 {
+                let x = 4 + (size.width - 8) * CGFloat(index) / 22
+                let age = style == .midnight ? abs(index - 11) : 22 - index
+                let level = CGFloat(min(1, max(0, history[age])))
+                switch style {
+                case .midnight:
+                    let half = 1.6 + 12 * level * (1 - CGFloat(age) / 16)
+                    path.addRoundedRect(in: CGRect(x: x - 1.6, y: mid - half, width: 3.2, height: half * 2),
+                                        cornerSize: CGSize(width: 1.6, height: 1.6))
+                case .bloom:
+                    let amplitude = (1.5 + 11 * level) * sin(.pi * CGFloat(index) / 22)
+                    let y = amplitude * sin(CGFloat(index) * 0.73)
+                    if index == 0 { path.move(to: CGPoint(x: x, y: mid)) }
+                    path.addLine(to: CGPoint(x: x, y: mid + y))
+                case .mist:
+                    guard index.isMultiple(of: 2) else { continue }
+                    let radius = 1.7 + level * 2.5
+                    path.addEllipse(in: CGRect(x: x - radius, y: mid - radius - 7 * level,
+                                              width: 2 * radius, height: 2 * radius))
+                }
+            }
+            if style == .bloom {
+                let stroke = StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+                context.stroke(path, with: paint, style: stroke)
+                context.opacity = 0.45
+                context.translateBy(x: 0, y: size.height)
+                context.scaleBy(x: 1, y: -1)
+                context.stroke(path, with: paint, style: stroke)
+            } else { context.fill(path, with: paint) }
+        }
+        .frame(height: 30)
     }
 }

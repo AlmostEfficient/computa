@@ -9,26 +9,84 @@ import os
         Window("Computa", id: "main") {
             SettingsView(model: model)
         }
+        .defaultSize(width: 820, height: 600)
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.presented)
-        MenuBarExtra("Computa", systemImage: "character.cursor.ibeam") {
+        MenuBarExtra {
             MenuContent(model: model)
+        } label: {
+            Image(nsImage: Self.quill).accessibilityLabel("Computa")
         }
     }
+
+    private static let quill: NSImage = {
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.scaleBy(x: 20.0 / 24, y: 20.0 / 24)
+            context.move(to: CGPoint(x: 2, y: 22))
+            context.addQuadCurve(to: CGPoint(x: 22, y: 1), control: CGPoint(x: 7, y: 4))
+            context.addQuadCurve(to: CGPoint(x: 19, y: 10), control: CGPoint(x: 22, y: 6))
+            context.addLine(to: CGPoint(x: 13, y: 12))
+            context.addLine(to: CGPoint(x: 17, y: 12))
+            context.addQuadCurve(to: CGPoint(x: 7, y: 17), control: CGPoint(x: 14, y: 17))
+            context.addLine(to: CGPoint(x: 5, y: 17))
+            context.addQuadCurve(to: CGPoint(x: 15, y: 6), control: CGPoint(x: 10, y: 10))
+            context.addQuadCurve(to: CGPoint(x: 4.8, y: 22), control: CGPoint(x: 7, y: 10))
+            context.closePath()
+            context.setFillColor(NSColor.black.cgColor)
+            context.fillPath()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
 }
 
 private struct MenuContent: View {
-    let model: AppModel
+    @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
+
     var body: some View {
-        Text(model.status)
-        Text("Hotkey: \(model.hotkeyName)")
+        let recent = Array(model.history.items.prefix(12))
+        Label(model.status, systemImage: model.recording ? "waveform" : "mic")
+        if model.busy {
+            Button("Cancel Dictation", systemImage: "xmark.circle") { model.cancel() }
+        } else if !model.ready {
+            Button("Set Up Permissions…", systemImage: "lock.shield") { open(.permissions) }
+        }
         Divider()
-        if model.busy { Button("Cancel Dictation") { model.cancel() } }
-        Button("Copy Last Transcript") { if let item = model.history.items.first { model.copy(item) } }.disabled(model.history.items.isEmpty)
-        Button("Open Computa…") { openWindow(id: "main"); NSApp.activate() }
-        Button("Restart Computa") { AppModel.relaunch() }
-        Button("Quit") { NSApplication.shared.terminate(nil) }
+        Section("Copy recent") {
+            if recent.isEmpty { Text("No dictations yet") }
+            ForEach(recent.prefix(2)) { item in
+                Button(item.preview(38), systemImage: "doc.on.doc") { model.copy(item) }
+            }
+            if recent.count > 2 {
+                Menu("Earlier Dictations", systemImage: "clock.arrow.circlepath") {
+                    ForEach(recent.dropFirst(2)) { item in
+                        Button(item.preview()) { model.copy(item) }
+                    }
+                }
+            }
+        }
+        Divider()
+        Button("Open History", systemImage: "text.alignleft") { open(.history) }
+        Button("Dictation Settings…", systemImage: "slider.horizontal.3") { open(.dictation) }
+        Menu("Visualizer", systemImage: "waveform") {
+            Picker("Style", selection: $style) {
+                ForEach(VisualizerStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.inline)
+        }
+        Divider()
+        Button("Restart Computa", systemImage: "arrow.clockwise") { AppModel.relaunch() }
+        Button("Quit Computa", systemImage: "power") { NSApp.terminate(nil) }
+    }
+
+    @AppStorage("visualizerStyle") private var style = VisualizerStyle.midnight
+
+    private func open(_ page: AppPage) {
+        model.page = page
+        openWindow(id: "main")
+        NSApp.activate()
     }
 }
 
@@ -81,6 +139,7 @@ private struct MenuContent: View {
     /// Recording or still transcribing: the menu offers Cancel.
     var busy = false
     let history: TranscriptHistory
+    var page = AppPage.history
     func copy(_ transcript: Transcript) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(transcript.text, forType: .string)

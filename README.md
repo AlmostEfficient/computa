@@ -2,7 +2,7 @@
 
 Native Swift 6 / macOS 15 menu-bar prototype. Open `Computa.xcodeproj`, select the Computa scheme, and run. Signing team is configured as `V5W4LV96XX`. Regenerate the project with `xcodegen generate` after adding source files.
 
-Use **Set up permissions** before the first capture. Hold Right Option to capture; release to finish. The menu also provides a capture button. Choose a built-in or wired input in macOS settings first: Bluetooth input is rejected before the engine is prepared.
+Open **Permissions** before the first capture. Hold Right Option to capture; release to finish. You can also start dictation from **Diagnostics**. Choose a built-in or wired input in macOS settings first: Bluetooth input is rejected before the engine is prepared.
 
 Gemini is the default provider. Its API key is stored in macOS Keychain, outside the source and app bundle. The key from `~/Projects/twitter/.env` has been imported on this Mac. Allow Computa’s Keychain access prompt on first use.
 
@@ -20,7 +20,13 @@ Endpoints:
 - Live: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained`
 - Model: `gemini-3.5-transcribe-live`
 
-Successful transcripts are inserted through Accessibility only if the original focused element is still focused; otherwise text is copied for manual paste. This fallback replaces the clipboard.
+Computa pastes into the frontmost app and restores the clipboard unless it changed. If secure input is active it copies the transcript for manual paste. Private, temporary, promised or oversized clipboard items (over 8 MiB in total) block both actions. Copy the result from History when ready.
+
+Choose **Visualizer** in the main window to [preview Midnight, Bloom and Mist](docs/visualizer.jpg). The menu also lets you switch styles.
+
+## Transcript history
+
+Computa saves the latest 500 transcripts to `~/Library/Application Support/Computa/transcripts.jsonl` (one JSON object per line: `id`, `date`, `text`; readable only by your user). Older entries are removed at launch and after each new dictation. You can delete single entries or use **Clear All** in the main window. The menu copies the last, second-to-last, or any of the 12 most recent. Text with nothing visible in it is never inserted, copied or stored.
 
 ## Measuring
 
@@ -40,7 +46,7 @@ xcodebuild -project Computa.xcodeproj -scheme Computa -configuration Debug CODE_
 swift scripts/summarize.swift
 ```
 
-Timing JSONL lives in `~/Library/Application Support/Computa/capture.jsonl`. It contains timing metadata, not audio or transcripts. Collect at least 20 independent cold launches and 20 paused trials. The summary reports request-to-start-return and request-to-first-callback percentiles. These are **not** physical key-event or acoustic-onset measurements.
+Timing JSONL lives in `~/Library/Application Support/Computa/capture.jsonl`. It contains timing metadata, not audio or transcripts (those are in `transcripts.jsonl`, see above). Collect at least 20 independent cold launches and 20 paused trials. The summary reports request-to-start-return and request-to-first-callback percentiles. These are **not** physical key-event or acoustic-onset measurements.
 
 ## Implementation boundary
 

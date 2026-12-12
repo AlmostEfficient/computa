@@ -129,6 +129,69 @@ import CaptureRing
     #expect(received[1].count == 640)
     #expect(dictation.audio.count == 3_840)
 }
+@Test func blankTranscriptsAreRejected() {
+    for blank in ["", " ", "   ", "\n", "\r\n", " \n\t ", "\u{00A0}", "\u{200B}", "\u{FEFF}\n", "\u{2028}"] {
+        #expect(Transcript.cleaned(blank) == nil)
+    }
+    #expect(Transcript.cleaned(" \n Hello there.\n") == "Hello there.")
+    #expect(Transcript.cleaned("\u{200B}ok\u{200B} ") == "ok")
+    #expect(Transcript.cleaned("?") == "?")
+}
+@Test @MainActor func historyKeepsOrderAndSurvivesRelaunch() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("computa-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("transcripts.jsonl")
+    let history = TranscriptHistory(url: url)
+    history.add("first"); history.add(" \n "); history.add("second\nline "); history.add("third")
+    #expect(history.items.map(\.text) == ["third", "second\nline", "first"])
+    #expect(history.items[1].preview() == "second line")
+    #expect(!history.storageProblem)
+    #expect(TranscriptHistory(url: url).items == history.items)
+    #expect(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o600)
+
+    // A write cut short must not damage its neighbours.
+    let handle = try FileHandle(forWritingTo: url)
+    try handle.seekToEnd(); try handle.write(contentsOf: Data("{\"id\":\"".utf8)); try handle.close()
+    let reopened = TranscriptHistory(url: url)
+    reopened.add("fourth")
+    #expect(TranscriptHistory(url: url).items.map(\.text) == ["fourth", "third", "second\nline", "first"])
+
+    reopened.delete(reopened.items[0].id)
+    #expect(TranscriptHistory(url: url).items.map(\.text) == ["third", "second\nline", "first"])
+    reopened.clear()
+    #expect(TranscriptHistory(url: url).items.isEmpty)
+}
+
+@Test @MainActor func historyLimitsExistingAndNewTranscriptsOnDisk() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("computa-test-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let url = directory.appendingPathComponent("transcripts.jsonl")
+    let limit = TranscriptHistory.limit
+    let encoder = JSONEncoder()
+    var data = Data()
+    for index in 0..<(limit + 2) {
+        data.append(try encoder.encode(Transcript(id: UUID(), date: .now, text: String(index))))
+        data.append(10)
+    }
+    try data.write(to: url)
+
+    let history = TranscriptHistory(url: url)
+    func checkHistory(oldest: Int) throws {
+        let lines = try Data(contentsOf: url).split(separator: 10)
+        let saved = try lines.map { try JSONDecoder().decode(Transcript.self, from: $0) }
+        #expect(saved.map(\.text) == (oldest..<(oldest + limit)).map(String.init))
+        #expect(history.items == Array(saved.reversed()))
+        #expect(!history.storageProblem)
+    }
+    try checkHistory(oldest: 2)
+    history.add(" ")
+    try checkHistory(oldest: 2)
+    history.add(String(limit + 2))
+    try checkHistory(oldest: 3)
+    #expect(TranscriptHistory(url: url).items == history.items)
+}
+
 @Test @MainActor func lockingDoesNotCancelClaimedSessions() async throws {
     let pool = GeminiWarmPool { _ in try Task.checkCancellation() }
     let first = await pool.take()

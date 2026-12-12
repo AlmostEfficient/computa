@@ -25,7 +25,7 @@ private struct MenuContent: View {
         Text("Hotkey: \(model.hotkeyName)")
         Divider()
         if model.busy { Button("Cancel Dictation") { model.cancel() } }
-        Button("Copy Last Transcript") { model.copyLastTranscript() }.disabled(model.lastTranscript == nil)
+        Button("Copy Last Transcript") { if let item = model.history.items.first { model.copy(item) } }.disabled(model.history.items.isEmpty)
         Button("Open Computa…") { openWindow(id: "main"); NSApp.activate() }
         Button("Restart Computa") { AppModel.relaunch() }
         Button("Quit") { NSApplication.shared.terminate(nil) }
@@ -64,6 +64,8 @@ private struct MenuContent: View {
     let telemetry = Telemetry()
     /// Launch with `-measureOnly YES` to time capture without any network or insertion.
     let measureOnly = UserDefaults.standard.bool(forKey: "measureOnly")
+    /// `-skipInsert YES` with `-dictateTest`: transcribe and store, but don't paste into the frontmost app.
+    private let skipInsert = UserDefaults.standard.bool(forKey: "skipInsert")
     private let capture = AudioCapture()
     private let hotkey = Hotkey()
     private let pool = GeminiWarmPool()
@@ -78,13 +80,11 @@ private struct MenuContent: View {
     private var finishing: Bool { !finishingDictations.isEmpty }
     /// Recording or still transcribing: the menu offers Cancel.
     var busy = false
-    /// The most recent transcript, kept in memory only (never written to disk).
-    var lastTranscript: String?
-    func copyLastTranscript() {
-        guard let lastTranscript else { return }
+    let history: TranscriptHistory
+    func copy(_ transcript: Transcript) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(lastTranscript, forType: .string)
-        status = "Copied last transcript"
+        NSPasteboard.general.setString(transcript.text, forType: .string)
+        status = "Copied transcript"
     }
     private func updateBusy() { busy = current != nil || finishing }
     private var drainTask: Task<Void, Never>?
@@ -107,7 +107,8 @@ private struct MenuContent: View {
     }
     var vocabulary: [VocabularyEntry] { VocabularyEntry.parse(vocabularyText) }
 
-    init() {
+    init(history: TranscriptHistory = TranscriptHistory()) {
+        self.history = history
         capture.onConfigurationChanged = { [weak self] reason in
             self?.handleAudioConfigurationChange(reason: reason)
         }
@@ -478,9 +479,8 @@ private struct MenuContent: View {
             trace("final text (\(trial.releaseToTextMS.map { Int($0) } ?? -1) ms, warm \(String(describing: dictation.wasWarm)), fallback \(trial.fallback == true)): \(text ?? "<none>")")
             if let text {
                 let final = VocabularyEntry.apply(vocabulary, to: text)
-                let trimmed = final.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { lastTranscript = trimmed }
-                status = Inserter.insert(final, into: nil)
+                history.add(final)
+                status = skipInsert ? "Transcribed (insertion off)" : Inserter.insert(final, into: nil)
             }
             else { status = "Transcription failed. Check your connection." }
             log(trial)

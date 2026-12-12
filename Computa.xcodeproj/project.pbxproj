@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		1CFF62E72EE6393E56D2B498 /* Focus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DA817A936D0A04882C1F93 /* Focus.swift */; };
+		1FD4FEE912B8A8A4072E75B6 /* TranscriptHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 376D22EF791048E2DEB2F683 /* TranscriptHistory.swift */; };
 		2279682AF30356573EB3ED81 /* CaptureRing.c in Sources */ = {isa = PBXBuildFile; fileRef = C1D6F9CBB6EDAF4AEC85CBE4 /* CaptureRing.c */; };
 		251439F6DB33269D60D2A4E9 /* CaptureRing.h in CopyFiles */ = {isa = PBXBuildFile; fileRef = A8B17AFDC5D3D1644C82B8D0 /* CaptureRing.h */; };
 		28ACC0B24F881020B961C745 /* libCaptureRing.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 960EA941E7CBE70FB6345B39 /* libCaptureRing.a */; };
@@ -50,6 +51,7 @@
 
 /* Begin PBXFileReference section */
 		09D0682A909B728B9BC26DA7 /* Telemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Telemetry.swift; sourceTree = "<group>"; };
+		376D22EF791048E2DEB2F683 /* TranscriptHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptHistory.swift; sourceTree = "<group>"; };
 		3981599795410912C0B884B9 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = module.modulemap; sourceTree = "<group>"; };
 		3E50993135C61B9D74B6263F /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		47BE0AAF16DB1F54D70E5313 /* Computa.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Computa.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -85,6 +87,14 @@
 				5FB1C95E5C3A72E162D414E4 /* AudioCapture.swift */,
 			);
 			path = Capture;
+			sourceTree = "<group>";
+		};
+		0720A8D78A170A7653F47315 /* History */ = {
+			isa = PBXGroup;
+			children = (
+				376D22EF791048E2DEB2F683 /* TranscriptHistory.swift */,
+			);
+			path = History;
 			sourceTree = "<group>";
 		};
 		091617A2E69F9C7B384AE3A0 /* Telemetry */ = {
@@ -126,6 +136,7 @@
 				E1E3347A1894340EA3B9D0B4 /* App */,
 				02B5A29C8E1EE5A18F79029D /* Capture */,
 				3937224C7FA3C72D185F8439 /* Context */,
+				0720A8D78A170A7653F47315 /* History */,
 				EFAB02F53735ABE2C547BFC0 /* Hotkey */,
 				34FAC5BEC28E70753E88A4CA /* Insert */,
 				3D655DDEDBE5C3A90D0F250C /* Overlay */,
@@ -299,6 +310,7 @@
 				7D928A8C50D90EED29F98943 /* SettingsView.swift in Sources */,
 				C3F1FAE4F64387755E7AAFC5 /* StreamingTranscriber.swift in Sources */,
 				8C27D2169849ED31A7C2FE78 /* Telemetry.swift in Sources */,
+				1FD4FEE912B8A8A4072E75B6 /* TranscriptHistory.swift in Sources */,
 				F21C89995E05D1A4239951F2 /* Vocabulary.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

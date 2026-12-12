@@ -129,6 +129,25 @@ import CaptureRing
     #expect(received[1].count == 640)
     #expect(dictation.audio.count == 3_840)
 }
+@Test func inserterFiltersHeavyAndPromisedTypes() {
+    let jpeg = NSPasteboard.PasteboardType("public.jpeg")
+    let dyn = NSPasteboard.PasteboardType("dyn.ah62d4rv4ge80c6x")
+    let promised = NSPasteboard.PasteboardType("com.apple.pasteboard.promised-file-url")
+    let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    let filtered = Inserter.typesToSnapshot(from: [.tiff, .png, dyn, promised, transient, .html, .string])
+    #expect(!filtered.contains(.tiff))
+    #expect(!filtered.contains(dyn))
+    #expect(!filtered.contains(promised))
+    #expect(!filtered.contains(transient))
+    #expect(filtered == [.string, .html, .png])
+
+    let tiffOnly = Inserter.typesToSnapshot(from: [.tiff, jpeg])
+    #expect(!tiffOnly.contains(.tiff))
+    #expect(tiffOnly == [jpeg])
+
+    let justTiff = Inserter.typesToSnapshot(from: [.tiff, .string])
+    #expect(justTiff == [.string, .tiff])
+}
 @Test func blankTranscriptsAreRejected() {
     for blank in ["", " ", "   ", "\n", "\r\n", " \n\t ", "\u{00A0}", "\u{200B}", "\u{FEFF}\n", "\u{2028}"] {
         #expect(Transcript.cleaned(blank) == nil)
@@ -190,6 +209,30 @@ import CaptureRing
     history.add(String(limit + 2))
     try checkHistory(oldest: 3)
     #expect(TranscriptHistory(url: url).items == history.items)
+}
+
+@Test @MainActor func clipboardRequiresCompletePublicSnapshot() throws {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    #expect(Inserter.snapshot(board) != nil)
+    for name in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+        board.clearContents()
+        board.setString("private", forType: .string)
+        board.setData(Data(), forType: .init(name))
+        #expect(Inserter.snapshot(board) == nil)
+        #expect(board.string(forType: .string) == "private")
+    }
+    board.clearContents()
+    let items = ["one", "two"].map { text in
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        return item
+    }
+    #expect(board.writeObjects(items))
+    #expect(Inserter.snapshot(board, maxTotalBytes: 5) == nil)
+    #expect(Inserter.snapshot(board)?.count == 2)
+    #expect(board.pasteboardItems?.count == 2)
 }
 
 @Test @MainActor func lockingDoesNotCancelClaimedSessions() async throws {

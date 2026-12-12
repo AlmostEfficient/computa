@@ -1,17 +1,32 @@
 import Foundation
+import CoreGraphics
 import Security
+import os
+
+private let netLog = Logger(subsystem: "dev.computa.app", category: "Network")
 
 /// Debug trace to stderr: message types and sizes, never audio.
 func trace(_ message: @autoclosure () -> String) {
     // Do not persist raw provider messages, transcripts, or token-bearing errors.
 }
 
+private final class KeyCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    func get() -> String? { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ key: String?) { lock.lock(); defer { lock.unlock() }; value = key }
+}
+
 enum GeminiCredentials {
+    private static let cache = KeyCache()
+    static func invalidateCache() { cache.set(nil) }
     static func key() throws -> String {
+        if let cached = cache.get() { return cached }
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "dev.computa.gemini", kSecAttrAccount as String: "api-key", kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data, let key = String(data: data, encoding: .utf8) else { throw GeminiError.credentials }
+        cache.set(key)
         return key
     }
 }
@@ -53,7 +68,10 @@ actor GeminiTranscriber: StreamingTranscriber {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["uses": 1])
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw GeminiError.token(status) }
+        guard status == 200 else {
+            if status == 401 || status == 403 { GeminiCredentials.invalidateCache() }
+            throw GeminiError.token(status)
+        }
         struct Token: Decodable { let name: String }
         let token = try JSONDecoder().decode(Token.self, from: data)
         var components = URLComponents(url: Self.socketEndpoint, resolvingAgainstBaseURL: false)!
@@ -128,15 +146,40 @@ actor GeminiTranscriber: StreamingTranscriber {
 }
 
 /// Keeps one connected session ready so a keypress never waits for token + TLS + setup.
-/// The idle session is replaced before the server's 60 s idle cutoff, after wake, and when it dies.
+/// The idle session is replaced before the server's 60 s idle cutoff, after wake, and when it dies,
+/// and pauses automatically when the Mac sleeps, locks, or sits idle.
 @MainActor final class GeminiWarmPool {
     private var next: (session: GeminiTranscriber, ready: Task<Void, Error>)?
+    private let connect: @MainActor (GeminiTranscriber) async throws -> Void
+
+    init(connect: @escaping @MainActor (GeminiTranscriber) async throws -> Void = { try await $0.connect() }) {
+        self.connect = connect
+    }
+
     private var refresher: Task<Void, Never>?
+    private var suspended = false
+    private var consecutiveFailures = 0
+    private var nextRetryAt = Date.distantPast
     /// Google closes an idle Live session 60 s after setup (measured 2026-11-14: "Socket is not connected"
     /// at +60.0 s every time), so the idle session is replaced well before that.
     static let maxAge: TimeInterval = 45
+    nonisolated static let idlePauseSeconds: TimeInterval = 300
+
+    nonisolated static func retryDelay(failures: Int) -> TimeInterval {
+        guard failures > 0 else { return 0 }
+        return min(60, 5 * pow(2.0, Double(failures - 1)))
+    }
+
+    nonisolated static func shouldWarm(suspended: Bool, idleSeconds: TimeInterval, now: Date, nextRetryAt: Date) -> Bool {
+        !suspended && idleSeconds < idlePauseSeconds && now >= nextRetryAt
+    }
+
+    private static func userIdleSeconds() -> TimeInterval {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    }
 
     func start() {
+        refresher?.cancel()
         warm()
         refresher = Task { [weak self] in
             while !Task.isCancelled {
@@ -145,25 +188,95 @@ actor GeminiTranscriber: StreamingTranscriber {
             }
         }
     }
-    func warm() {
-        if let old = next { Task { await old.session.cancel() } }
-        let session = GeminiTranscriber()
-        next = (session, Task { try await session.connect() })
+
+    func setSuspended(_ value: Bool) {
+        guard suspended != value else { return }
+        suspended = value
+        if value {
+            if let old = next {
+                old.ready.cancel()
+                Task { await old.session.cancel() }
+                next = nil
+            }
+            netLog.notice("Paused warm session pool")
+        } else {
+            consecutiveFailures = 0
+            nextRetryAt = .distantPast
+            warm()
+            netLog.notice("Resumed warm session pool")
+        }
     }
+
+    private func warm() {
+        guard !suspended else { return }
+        if let old = next {
+            old.ready.cancel()
+            Task { await old.session.cancel() }
+        }
+        next = makeSession()
+    }
+
+    private func makeSession() -> (session: GeminiTranscriber, ready: Task<Void, Error>) {
+        let session = GeminiTranscriber()
+        let ready = Task { [weak self, connect] in
+            do {
+                try await connect(session)
+                self?.noteWarmSuccess()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                self?.noteWarmFailure(error)
+                throw error
+            }
+        }
+        return (session, ready)
+    }
+
+    private func noteWarmSuccess() {
+        consecutiveFailures = 0
+        nextRetryAt = .distantPast
+    }
+
+    private func noteWarmFailure(_ error: Error) {
+        consecutiveFailures += 1
+        let delay = Self.retryDelay(failures: consecutiveFailures)
+        nextRetryAt = Date().addingTimeInterval(delay)
+        netLog.notice("Warm session connect failed (\(String(describing: error), privacy: .public)); next retry in \(Int(delay)) s")
+    }
+
     private func refreshIfNeeded() async {
+        let idle = Self.userIdleSeconds()
+        guard Self.shouldWarm(suspended: suspended, idleSeconds: idle, now: Date(), nextRetryAt: nextRetryAt) else {
+            if (suspended || idle >= Self.idlePauseSeconds), let current = next {
+                let state = await current.session.state
+                if next?.session === current.session, state == .dead || Date().timeIntervalSince(current.session.createdAt) > Self.maxAge {
+                    next = nil
+                    current.ready.cancel()
+                    await current.session.cancel()
+                }
+            }
+            return
+        }
         guard let next else { return warm() }
         let state = await next.session.state
+        guard self.next?.session === next.session else { return }
         if state == .dead || Date().timeIntervalSince(next.session.createdAt) > Self.maxAge { warm() }
     }
+
     /// Hands out the idle session (still connecting is fine: audio queues behind `ready`) and warms a replacement.
     /// `wasWarm` reports whether it was already connected at the keypress.
     func take() async -> (session: GeminiTranscriber, ready: Task<Void, Error>, wasWarm: Bool) {
-        if next == nil { warm() }
-        if await next!.session.state == .dead { warm() }
-        let current = next!
-        let wasWarm = await current.session.state == .ready
+        consecutiveFailures = 0
+        nextRetryAt = .distantPast
+        // Claim the session before yielding. Sleep, lock and other callers can only touch its replacement.
+        let current = next ?? makeSession()
         next = nil
         warm()
-        return (current.session, current.ready, wasWarm)
+        let state = await current.session.state
+        if state == .dead {
+            let replacement = makeSession()
+            return (replacement.session, replacement.ready, false)
+        }
+        return (current.session, current.ready, state == .ready)
     }
 }

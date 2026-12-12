@@ -8,4 +8,5 @@ size_t ring_write(CaptureRing *ring, const float *samples, size_t count, uint64_
 size_t ring_read(CaptureRing *ring, float *samples, size_t count);
 uint64_t ring_first_host(CaptureRing *ring);
 uint64_t ring_dropped(CaptureRing *ring);
+uint64_t ring_callbacks(CaptureRing *ring);
 void ring_reset(CaptureRing *ring);

@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import os
 @preconcurrency import ApplicationServices
 
 @main struct ComputaApp: App {
@@ -32,7 +33,13 @@ private struct MenuContent: View {
 }
 
 @MainActor @Observable final class AppModel {
-    var status = "Set up permissions before capturing" { didSet { FileHandle.standardError.write(Data("status: \(status)\n".utf8)) } }
+    private let appLog = Logger(subsystem: "dev.computa.app", category: "App")
+    var status = "Set up permissions before capturing" {
+        didSet {
+            appLog.info("status: \(self.status, privacy: .public)")
+            FileHandle.standardError.write(Data("status: \(status)\n".utf8))
+        }
+    }
     var recording = false
     var hotkeyName = HotkeyBinding.load().name
     var recordingHotkey = false
@@ -82,6 +89,8 @@ private struct MenuContent: View {
     private func updateBusy() { busy = current != nil || finishing }
     private var drainTask: Task<Void, Never>?
     private var releaseTask: Task<Void, Never>?
+    private var reconfigureTask: Task<Void, Never>?
+    private var poolStarted = false
     private var selfTesting = false
     private let overlay = OverlayController()
     /// After a dictation the mic stays on until this time, so the next one starts with pre-roll.
@@ -99,8 +108,55 @@ private struct MenuContent: View {
     var vocabulary: [VocabularyEntry] { VocabularyEntry.parse(vocabularyText) }
 
     init() {
+        capture.onConfigurationChanged = { [weak self] reason in
+            self?.handleAudioConfigurationChange(reason: reason)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !self.measureOnly { self.pool.setSuspended(true) }
+                guard self.current == nil else { return }
+                self.idleTask?.cancel(); self.idleTask = nil
+                self.warmUntil = .distantPast
+                self.capture.pause()
+                self.appLog.notice("Paused audio capture before sleep")
+            }
+        }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if let self, self.ready, !self.measureOnly { self.pool.warm() } }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.ready, !self.measureOnly { self.pool.setSuspended(false) }
+                if self.micGranted, self.current == nil {
+                    self.idleTask?.cancel(); self.idleTask = nil
+                    self.warmUntil = .distantPast
+                    self.capture.invalidate(reason: "system wake")
+                    self.scheduleAudioReconfigure(reason: "system wake", delayMS: 500, retries: [1500, 3500])
+                }
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.measureOnly else { return }
+                self.pool.setSuspended(true)
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.ready, !self.measureOnly else { return }
+                self.pool.setSuspended(false)
+            }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.measureOnly else { return }
+                self.pool.setSuspended(true)
+            }
+        }
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.ready, !self.measureOnly else { return }
+                self.pool.setSuspended(false)
+            }
         }
         overlay.model.onCancel = { [weak self] in self?.cancel() }
         hotkey.onEscape = { [weak self] in
@@ -115,6 +171,7 @@ private struct MenuContent: View {
         }
         hotkey.setHandler { [weak self] edge in
             guard let self else { return }
+            if !self.ready && self.micGranted && edge.down { self.retrySetup() }
             guard self.ready else { if edge.down { self.status = "Hotkey detected, but the microphone isn't set up yet" }; return }
             if self.toggleMode {
                 guard edge.down else { return }   // releases don't matter in toggle mode
@@ -127,7 +184,16 @@ private struct MenuContent: View {
         refreshPermissions()
         // Permissions change in System Settings while we run; poll so the window stays truthful
         // and the tap upgrades to active as soon as Accessibility is granted.
-        Task { while true { refreshPermissions(); try? await Task.sleep(for: .seconds(1)) } }
+        Task {
+            var tick = 0
+            while true {
+                try? await Task.sleep(for: .seconds(1))
+                tick += 1
+                hotkey.ensureEnabled()
+                let allGood = micGranted && accessibilityGranted && inputMonitoringGranted && tapMode == .active && ready
+                if !allGood || tick % 30 == 0 { refreshPermissions() }
+            }
+        }
     }
 
     func refreshPermissions() {
@@ -175,8 +241,8 @@ private struct MenuContent: View {
 
     private func setUp() {
         guard !ready else { return }
-        do { try capture.prepare() } catch { setupFailed = true; status = "Microphone setup failed: \(error). Pick a built-in or USB mic, then Retry."; return }
-        if !ready && !measureOnly { pool.start() }
+        do { try capture.prepare() } catch { setupFailed = true; status = "Microphone setup failed: \(error.localizedDescription) Pick a built-in or USB mic, then Retry."; return }
+        if !poolStarted && !measureOnly { pool.start(); poolStarted = true }
         ready = true
         status = idleStatus
         if hotkey.mode == .none && !hotkey.install() { status = "Microphone ready. Grant Input Monitoring for the hotkey." }
@@ -186,6 +252,58 @@ private struct MenuContent: View {
         if UserDefaults.standard.bool(forKey: "overlayDemo") { Task { await overlayDemo() } }
         let trials = UserDefaults.standard.integer(forKey: "selfTest")
         if trials > 0 { Task { await selfTest(trials) } }
+    }
+
+    private func handleAudioConfigurationChange(reason: String) {
+        if current != nil {
+            appLog.notice("Audio configuration changed during dictation (\(reason, privacy: .public)); rebuilding in-place")
+            do {
+                try capture.rebuildAndRestart(reason: reason)
+            } catch {
+                appLog.error("In-place rebuild failed: \(String(describing: error), privacy: .public)")
+            }
+            return
+        }
+        idleTask?.cancel(); idleTask = nil
+        warmUntil = .distantPast
+        capture.invalidate(reason: reason)
+        scheduleAudioReconfigure(reason: reason, delayMS: 200, retries: [1200])
+    }
+
+    private func scheduleAudioReconfigure(reason: String, delayMS: Int, retries: [Int] = []) {
+        reconfigureTask?.cancel()
+        reconfigureTask = Task { [weak self] in
+            let delays = [delayMS] + retries
+            for (index, waitMS) in delays.enumerated() {
+                do { try await Task.sleep(for: .milliseconds(waitMS)) } catch { return }
+                guard let self, self.current == nil, self.micGranted else { return }
+                do {
+                    try self.capture.prepare()
+                    self.setupFailed = false
+                    let wasErrorStatus = !self.ready || self.status.hasPrefix("Microphone setup failed")
+                        || self.status.hasPrefix("Bluetooth") || self.status.hasPrefix("No audio")
+                        || self.status.hasPrefix("Start failed")
+                    if !self.poolStarted && !self.measureOnly { self.pool.start(); self.poolStarted = true }
+                    self.ready = true
+                    if wasErrorStatus { self.status = self.idleStatus }
+                    self.appLog.notice("Audio capture reconfigured (\(reason, privacy: .public))")
+                    return
+                } catch AudioCapture.CaptureError.bluetoothInput {
+                    self.setupFailed = true
+                    self.ready = false
+                    self.status = "Bluetooth mic ignored. Switch to a built-in or USB mic."
+                    self.appLog.notice("Audio reconfigure paused: Bluetooth input active")
+                    return
+                } catch {
+                    self.appLog.error("Audio reconfigure attempt \(index + 1) failed (\(reason, privacy: .public)): \(String(describing: error), privacy: .public)")
+                    if index == delays.count - 1 {
+                        self.setupFailed = true
+                        self.ready = false
+                        self.status = "Microphone setup failed: \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
     }
 
     /// While the mic runs between dictations, keep only the last half second, and pause it once
@@ -211,10 +329,11 @@ private struct MenuContent: View {
     /// session handoff) runs before it.
     func keyDown(_ edge: KeyEdge?) {
         guard ready, current == nil else { return }
+        reconfigureTask?.cancel(); reconfigureTask = nil
         keyHost = edge?.tapHost ?? mach_absolute_time()
         eventToTapMS = edge?.eventToTapMS
-        let wasRunning = capture.running
-        do { try capture.start() } catch { status = "Start failed: \(error)"; return }
+        let wasRunning = capture.running && capture.isConfigurationStale() == nil
+        do { try capture.start() } catch { status = "Start failed: \(error.localizedDescription)"; return }
         capture.beginDictation(keepPreRoll: wasRunning)
         startReturnMS = Self.ms(since: keyHost)
         recording = true
@@ -230,12 +349,37 @@ private struct MenuContent: View {
                 dictation.session = taken.session; dictation.wasWarm = taken.wasWarm
                 try await taken.ready.value
                 try await taken.session.begin()
+                for await chunk in dictation.chunks {
+                    try Task.checkCancellation()
+                    try await taken.session.send(pcm: chunk)
+                }
             }
         } else { status = "Measuring • audio discarded" }
         drainTask = Task {
+            var watchdog = StallWatchdog(initialCallbacks: capture.callbacks, nowSeconds: ProcessInfo.processInfo.systemUptime)
+            var loggedExhausted = false
             while !Task.isCancelled {
                 let pcm = capture.drainPCM16()
                 if !measureOnly { dictation.pump(pcm) }
+                switch watchdog.tick(callbacks: capture.callbacks, nowSeconds: ProcessInfo.processInfo.systemUptime) {
+                case .ok:
+                    if watchdog.sawAudio { dictation.receivedCallbacks = true }
+                case .recover(let attempt):
+                    capture.resetLevel()
+                    appLog.error("Audio capture stalled (0 callbacks for 400ms, attempt \(attempt)); rebuilding engine")
+                    do {
+                        try capture.rebuildAndRestart(reason: "stall watchdog attempt \(attempt)")
+                        watchdog.noteRestarted(callbacks: capture.callbacks, nowSeconds: ProcessInfo.processInfo.systemUptime)
+                    } catch {
+                        appLog.error("Stall recovery failed: \(String(describing: error), privacy: .public)")
+                    }
+                case .exhausted:
+                    capture.resetLevel()
+                    if !loggedExhausted {
+                        loggedExhausted = true
+                        appLog.error("Audio capture stalled after max recovery attempts")
+                    }
+                }
                 dictation.peak = max(dictation.peak, capture.level)
                 overlay.model.push(capture.level)
                 try? await Task.sleep(for: .milliseconds(20))
@@ -247,7 +391,10 @@ private struct MenuContent: View {
     private func stopRecording() {
         releaseTask?.cancel(); releaseTask = nil
         drainTask?.cancel(); drainTask = nil
-        if let current, !measureOnly { current.pump(capture.drainPCM16(final: true)) }
+        if let current, !measureOnly {
+            current.pump(capture.drainPCM16(final: true), flush: true)
+            current.finishSending()
+        }
         current = nil; recording = false
         updateBusy()
         if measureOnly || !warmMic || selfTesting { warmUntil = .distantPast; capture.pause() }
@@ -269,7 +416,9 @@ private struct MenuContent: View {
     private func completeKeyUp(_ edge: KeyEdge?, releaseHost: UInt64) {
         guard let dictation = current else { return }
         let first = capture.firstHost
+        let callbackCount = capture.callbacks
         stopRecording()
+        appLog.notice("Dictation ended: callbacks=\(callbackCount) received=\(dictation.receivedCallbacks) bytes=\(dictation.audio.count) peak=\(dictation.peak, format: .fixed(precision: 3))")
         var trial = Trial(source: edge != nil ? "key" : selfTesting ? "selftest" : "manual",
                           condition: dictation.preRolled ? "warm-mic" : used ? "paused" : "cold", sampleRate: capture.sampleRate,
                           eventToTapMS: eventToTapMS, startReturnMS: startReturnMS,
@@ -277,6 +426,14 @@ private struct MenuContent: View {
                           droppedFrames: capture.dropped)
         used = true
         guard !measureOnly else { log(trial); status = "Saved capture timing"; overlay.hide(); return }
+        if !dictation.receivedCallbacks && Date().timeIntervalSince(dictation.startedAt) >= 0.45 {
+            dictation.discard()
+            overlay.hide()
+            status = "No audio from microphone — reconnecting"
+            capture.invalidate(reason: "zero callbacks during dictation")
+            scheduleAudioReconfigure(reason: "zero callbacks", delayMS: 200, retries: [1000])
+            return
+        }
         // Tap-tap with nothing said: don't wait on a server that has nothing to transcribe.
         if Date().timeIntervalSince(dictation.startedAt) < 0.35 || dictation.peak < Self.speechLevel {
             dictation.discard()
@@ -305,7 +462,8 @@ private struct MenuContent: View {
                 await dictation.session?.cancel()
                 if !dictation.cancelled {
                     let replay = GeminiTranscriber(), audio = dictation.audio
-                    text = try? await Self.deadline(Self.replaySeconds, onTimeout: { Task { await replay.cancel() } }) {
+                    let replayTimeout = min(45.0, max(Self.replaySeconds, 12.0 + Double(audio.count) / 64_000.0))
+                    text = try? await Self.deadline(replayTimeout, onTimeout: { Task { await replay.cancel() } }) {
                         try await Self.replay(audio, on: replay)
                     }
                     trial.fallback = true
@@ -494,28 +652,99 @@ private struct MenuContent: View {
     }
 }
 
+struct StallWatchdog {
+    let stallThresholdSeconds: Double
+    let maxAttempts: Int
+    private(set) var attempts = 0
+    private(set) var lastCallbacks: UInt64
+    private(set) var lastProgressSeconds: Double
+    private(set) var sawAudio = false
+    enum Action: Equatable { case ok, recover(attempt: Int), exhausted }
+
+    init(initialCallbacks: UInt64, nowSeconds: Double, stallThresholdSeconds: Double = 0.40, maxAttempts: Int = 2) {
+        self.stallThresholdSeconds = stallThresholdSeconds
+        self.maxAttempts = maxAttempts
+        self.lastCallbacks = initialCallbacks
+        self.lastProgressSeconds = nowSeconds
+    }
+
+    mutating func tick(callbacks: UInt64, nowSeconds: Double) -> Action {
+        if callbacks > lastCallbacks {
+            lastCallbacks = callbacks
+            lastProgressSeconds = nowSeconds
+            sawAudio = true
+            return .ok
+        }
+        if nowSeconds - lastProgressSeconds + 1e-9 >= stallThresholdSeconds {
+            if attempts < maxAttempts {
+                attempts += 1
+                lastProgressSeconds = nowSeconds
+                return .recover(attempt: attempts)
+            }
+            return .exhausted
+        }
+        return .ok
+    }
+
+    mutating func noteRestarted(callbacks: UInt64, nowSeconds: Double) {
+        lastCallbacks = callbacks
+        lastProgressSeconds = nowSeconds
+    }
+}
+
 @MainActor private final class DeadlineOnce { var done = false }
 
 /// One press-to-release (or press-to-press) recording and its streaming session.
 @MainActor final class Dictation {
+    static let streamBatchBytes = 3_200   // 100 ms of 16 kHz mono PCM16
     let startedAt = Date()
     let preRolled: Bool
     var session: GeminiTranscriber?
     var wasWarm: Bool?
     var sendTask: Task<Void, Error>?
+    let chunks: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private var pending = Data()
+    private var finishedSending = false
     /// 16 kHz PCM16 (32 kB/s), kept for replay if streaming fails.
     private(set) var audio = Data()
     var peak: Float = 0
+    var receivedCallbacks = false
     private(set) var cancelled = false
-    init(preRolled: Bool) { self.preRolled = preRolled }
-    func pump(_ pcm: Data) {
-        guard !pcm.isEmpty, !cancelled else { return }
-        audio.append(pcm)
-        let previous = sendTask
-        sendTask = Task { try await previous?.value; try await self.session?.send(pcm: pcm) }
+
+    init(preRolled: Bool) {
+        self.preRolled = preRolled
+        (self.chunks, self.continuation) = AsyncStream.makeStream(of: Data.self)
     }
+
+    func pump(_ pcm: Data, flush: Bool = false) {
+        guard !cancelled, !finishedSending else { return }
+        if !pcm.isEmpty {
+            audio.append(pcm)
+            pending.append(pcm)
+        }
+        if pending.count >= Self.streamBatchBytes || (flush && !pending.isEmpty) {
+            continuation.yield(pending)
+            pending.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func finishSending() {
+        guard !finishedSending else { return }
+        finishedSending = true
+        if !pending.isEmpty && !cancelled {
+            continuation.yield(pending)
+            pending.removeAll()
+        }
+        continuation.finish()
+    }
+
     func discard() {
         cancelled = true
+        finishedSending = true
+        pending.removeAll()
+        continuation.finish()
+        sendTask?.cancel()
         let session = session
         Task { await session?.cancel() }
     }

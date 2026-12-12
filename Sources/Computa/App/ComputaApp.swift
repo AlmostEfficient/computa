@@ -128,10 +128,16 @@ private struct MenuContent: View {
     private let capture = AudioCapture()
     private let hotkey = Hotkey()
     private let pool = GeminiWarmPool()
+    var recognitionHints = UserDefaults.standard.string(forKey: "recognitionHints") ?? "" {
+        didSet {
+            UserDefaults.standard.set(recognitionHints, forKey: "recognitionHints")
+            pool.options.hints = RecognitionOptions.parseHints(recognitionHints)
+        }
+    }
     var multilingual = UserDefaults.standard.bool(forKey: "multilingual") {
         didSet {
             UserDefaults.standard.set(multilingual, forKey: "multilingual")
-            pool.language = multilingual ? .automatic : .english
+            pool.options.language = multilingual ? .automatic : .english
         }
     }
     private var keyHost: UInt64 = 0
@@ -175,7 +181,8 @@ private struct MenuContent: View {
 
     init(history: TranscriptHistory = TranscriptHistory()) {
         self.history = history
-        pool.language = multilingual ? .automatic : .english
+        pool.options.hints = RecognitionOptions.parseHints(recognitionHints)
+        pool.options.language = multilingual ? .automatic : .english
         capture.onConfigurationChanged = { [weak self] reason in
             self?.handleAudioConfigurationChange(reason: reason)
         }
@@ -405,7 +412,7 @@ private struct MenuContent: View {
         capture.beginDictation(keepPreRoll: wasRunning)
         startReturnMS = Self.ms(since: keyHost)
         recording = true
-        let dictation = Dictation(preRolled: wasRunning, language: pool.language)
+        let dictation = Dictation(preRolled: wasRunning, options: pool.options)
         current = dictation
         updateBusy()
         overlay.show()
@@ -413,7 +420,7 @@ private struct MenuContent: View {
         if !measureOnly {
             status = "Listening…"
             dictation.sendTask = Task {
-                let taken = await pool.take(for: dictation.language)
+                let taken = await pool.take(for: dictation.options)
                 dictation.session = taken.session; dictation.wasWarm = taken.wasWarm
                 try await taken.ready.value
                 try await taken.session.begin()
@@ -529,7 +536,7 @@ private struct MenuContent: View {
                 trace("stream failed: \(error); replaying")
                 await dictation.session?.cancel()
                 if !dictation.cancelled {
-                    let replay = GeminiTranscriber(language: dictation.language), audio = dictation.audio
+                    let replay = GeminiTranscriber(options: dictation.options), audio = dictation.audio
                     let replayTimeout = min(45.0, max(Self.replaySeconds, 12.0 + Double(audio.count) / 64_000.0))
                     text = try? await Self.deadline(replayTimeout, onTimeout: { Task { await replay.cancel() } }) {
                         try await Self.replay(audio, on: replay)
@@ -545,8 +552,8 @@ private struct MenuContent: View {
             trial.releaseToTextMS = Self.ms(since: releaseHost)
             trace("final text (\(trial.releaseToTextMS.map { Int($0) } ?? -1) ms, warm \(String(describing: dictation.wasWarm)), fallback \(trial.fallback == true)): \(text ?? "<none>")")
             if let text {
-                guard let cleaned = Transcript.cleaned(text), dictation.language.accepts(cleaned) else {
-                    status = dictation.language == .english ? "No clear English detected" : "No speech detected"
+                guard let cleaned = Transcript.cleaned(text), dictation.options.language.accepts(cleaned) else {
+                    status = dictation.options.language == .english ? "No clear English detected" : "No speech detected"
                     log(trial)
                     return
                 }
@@ -592,7 +599,7 @@ private struct MenuContent: View {
     }
 
     /// Fallback: a fresh session fed the whole recording, so a dead stream does not lose the dictation.
-    private static func replay(_ audio: Data, on session: GeminiTranscriber = GeminiTranscriber()) async throws -> String {
+    private static func replay(_ audio: Data, on session: GeminiTranscriber) async throws -> String {
         try await session.connect()
         try await session.begin()
         var offset = 0
@@ -682,7 +689,7 @@ private struct MenuContent: View {
         // Find the "data" chunk; `say` and afconvert write extra chunks before it.
         guard let marker = wav.range(of: Data("data".utf8)) else { trace("no data chunk"); return }
         let pcm = wav.subdata(in: (marker.upperBound + 4)..<wav.count)
-        let session = GeminiTranscriber()
+        let session = GeminiTranscriber(options: pool.options)
         let started = Date()
         do {
             try await session.connect(); trace("connected in \(Int(Date().timeIntervalSince(started) * 1000)) ms; idling 3 s")
@@ -699,7 +706,7 @@ private struct MenuContent: View {
             trace("STREAM OK in \(Int(Date().timeIntervalSince(release) * 1000)) ms: \(text)")
         } catch { trace("STREAM FAILED: \(error)") }
         let replayStart = Date()
-        do { let text = try await Self.replay(pcm); trace("REPLAY OK in \(Int(Date().timeIntervalSince(replayStart) * 1000)) ms: \(text)") }
+        do { let text = try await Self.replay(pcm, on: GeminiTranscriber(options: pool.options)); trace("REPLAY OK in \(Int(Date().timeIntervalSince(replayStart) * 1000)) ms: \(text)") }
         catch { trace("REPLAY FAILED: \(error)") }
         NSApplication.shared.terminate(nil)
     }
@@ -770,7 +777,7 @@ struct StallWatchdog {
 @MainActor final class Dictation {
     static let streamBatchBytes = 3_200   // 100 ms of 16 kHz mono PCM16
     let startedAt = Date()
-    let language: DictationLanguage
+    let options: RecognitionOptions
     let preRolled: Bool
     var session: GeminiTranscriber?
     var wasWarm: Bool?
@@ -785,8 +792,8 @@ struct StallWatchdog {
     var receivedCallbacks = false
     private(set) var cancelled = false
 
-    init(preRolled: Bool, language: DictationLanguage = .english) {
-        self.language = language
+    init(preRolled: Bool, options: RecognitionOptions = .init()) {
+        self.options = options
         self.preRolled = preRolled
         (self.chunks, self.continuation) = AsyncStream.makeStream(of: Data.self)
     }

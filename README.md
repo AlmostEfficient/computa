@@ -28,6 +28,8 @@ Choose **Visualizer** in the main window to [preview Midnight, Bloom and Mist](d
 
 Computa defaults to English. It asks Gemini for English and skips results containing non-Latin letters or detected with high confidence as another language. Short guesses in Latin letters can still slip through. Turn on **Multilingual dictation** in the menu or under **Dictation** for automatic detection starting with the next recording.
 
+Under **Dictation**, enter preferred spellings in **Recognition hints** and click **Apply**. Gemini receives these hints when a session opens. A hint can favor “wassup” while still allowing “what’s up” in context. Only the separate local **Vocabulary** rules force replacements.
+
 ## Transcript history
 
 Computa saves the latest 500 transcripts to `~/Library/Application Support/Computa/transcripts.jsonl` (one JSON object per line: `id`, `date`, `text`; readable only by your user). Older entries are removed at launch and after each new dictation. You can delete single entries or use **Clear All** in the main window. The menu copies the last, second-to-last, or any of the 12 most recent. Text with nothing visible in it is never inserted, copied or stored.

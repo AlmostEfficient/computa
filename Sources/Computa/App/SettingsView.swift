@@ -20,6 +20,7 @@ enum AppPage: String, CaseIterable {
 
 struct SettingsView: View {
     @Bindable var model: AppModel
+    @State private var hints = ""
     @AppStorage("visualizerStyle") private var style = VisualizerStyle.midnight
     private var needsSetup: Bool {
         !model.micGranted || !model.accessibilityGranted || !model.inputMonitoringGranted || model.setupFailed
@@ -100,6 +101,19 @@ struct SettingsView: View {
                                 .toggleStyle(.switch).controlSize(.small)
                             Text(model.multilingual ? "Automatically detect the spoken language." : "English only. Computa skips results that look like another language.")
                                 .font(.callout).foregroundStyle(.secondary)
+                            Divider().padding(.vertical, 4)
+                            Text("Recognition hints").fontWeight(.medium)
+                            Text("Gemini receives these spellings as suggestions. Separate them with commas. Vocabulary replacements stay on this Mac.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            HStack {
+                                TextField("Names, slang, technical terms", text: $hints)
+                                    .onAppear { hints = model.recognitionHints }
+                                Button("Apply") { model.recognitionHints = hints }
+                                    .disabled(hints == model.recognitionHints || RecognitionOptions.parseHints(hints).count > 1000)
+                            }
+                            if RecognitionOptions.parseHints(hints).count > 1000 {
+                                Text("Use up to 1,000 hints.").foregroundStyle(.orange)
+                            }
                         }
                         hotkeySection
                         dictationSection

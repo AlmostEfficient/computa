@@ -264,13 +264,39 @@ import CaptureRing
 @Test @MainActor func languageChangeReplacesOnlyIdleSession() async throws {
     let pool = GeminiWarmPool { _ in try Task.checkCancellation() }
     let first = await pool.take()
-    pool.language = .automatic
+    pool.options.language = .automatic
     let second = await pool.take()
-    pool.language = .english
+    pool.options.language = .english
     let third = await pool.take()
     pool.setSuspended(true)
-    #expect(first.session.language == .english)
-    #expect(second.session.language == .automatic)
-    #expect(third.session.language == .english)
+    #expect(first.session.options.language == .english)
+    #expect(second.session.options.language == .automatic)
+    #expect(third.session.options.language == .english)
+    for task in [first.ready, second.ready, third.ready] { try await task.value }
+}
+
+@Test func recognitionHintsSuggestSpellingsWithoutChangingFinishedText() {
+    let hints = RecognitionOptions.parseHints(" wassup, , WASSUP, Ghostty ")
+    #expect(hints == ["wassup", "Ghostty"])
+    #expect(RecognitionOptions().transcriptionConfig["customVocabulary"] == nil)
+    let options = RecognitionOptions(hints: hints)
+    #expect(options.transcriptionConfig["customVocabulary"] == hints)
+    #expect(options.transcriptionConfig["languageCodes"] == ["en-US"])
+    #expect(RecognitionOptions(language: .automatic, hints: hints).transcriptionConfig == ["customVocabulary": hints])
+    #expect(options.language.accepts("wassup wassup wassup"))
+    #expect(options.language.accepts("What's up with the server?"))
+}
+
+@Test @MainActor func changingHintsRefreshesTheNextSession() async throws {
+    let pool = GeminiWarmPool { _ in try Task.checkCancellation() }
+    let first = await pool.take()
+    pool.options.hints = ["wassup"]
+    let second = await pool.take()
+    pool.options.hints = []
+    let third = await pool.take()
+    pool.setSuspended(true)
+    #expect(first.session.options.hints.isEmpty)
+    #expect(second.session.options.hints == ["wassup"])
+    #expect(third.session.options.hints.isEmpty)
     for task in [first.ready, second.ready, third.ready] { try await task.value }
 }

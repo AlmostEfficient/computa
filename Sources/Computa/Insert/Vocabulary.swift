@@ -1,8 +1,8 @@
 import Foundation
 
 /// A user vocabulary line: `Term` or `Term: misheard, other misheard`.
-/// The transcription model ignores hints, so terms are enforced on the final text:
-/// listed mishearings become the term, and the term itself gets its exact capitalisation.
+/// These local rules apply after recognition and are never sent to Gemini.
+/// Listed mishearings become the term, and the term itself gets its exact capitalisation.
 struct VocabularyEntry: Equatable {
     let term: String
     let misheard: [String]

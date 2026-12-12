@@ -64,12 +64,32 @@ enum DictationLanguage: String, Sendable {
     }
 }
 
+/// Only explicitly configured recognition hints go to Gemini. Local replacements stay on the Mac.
+struct RecognitionOptions: Equatable, Sendable {
+    var language: DictationLanguage = .english
+    var hints: [String] = []
+
+    static func parseHints(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        return raw.split(separator: ",").compactMap { part -> String? in
+            guard let term = Transcript.cleaned(String(part)), seen.insert(term.lowercased()).inserted else { return nil }
+            return term
+        }
+    }
+
+    var transcriptionConfig: [String: [String]] {
+        var config = language.transcriptionConfig
+        if !hints.isEmpty { config["customVocabulary"] = hints }
+        return config
+    }
+}
+
 /// One Live session = one dictation. `connect()` does the slow part (token, TLS, setup) and can run
 /// ahead of time; `begin()` marks the start of speech. A warmed session that the server closes
 /// reports `state == .dead` so the caller can replace it instead of streaming into a dead socket.
 actor GeminiTranscriber: StreamingTranscriber {
-    nonisolated let language: DictationLanguage
-    init(language: DictationLanguage = .english) { self.language = language }
+    nonisolated let options: RecognitionOptions
+    init(options: RecognitionOptions = .init()) { self.options = options }
 
     static let tokenEndpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta/auth_tokens")!
     static let socketEndpoint = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained")!
@@ -104,9 +124,7 @@ actor GeminiTranscriber: StreamingTranscriber {
         self.socket = socket; socket.resume()
         let setupTimeout = Task { try await Task.sleep(for: .seconds(15)); socket.cancel(with: .goingAway, reason: nil) }
         defer { setupTimeout.cancel() }
-        // Vocabulary hints are not sent: this model ignores systemInstruction and context text
-        // (tested 2026-11-14). Terms are applied locally after transcription instead.
-        try await write(["setup": ["model": "models/gemini-3.5-transcribe-live", "generationConfig": ["responseModalities": ["TEXT"]], "inputAudioTranscription": language.transcriptionConfig, "realtimeInputConfig": ["automaticActivityDetection": ["disabled": true]]]])
+        try await write(["setup": ["model": "models/gemini-3.5-transcribe-live", "generationConfig": ["responseModalities": ["TEXT"]], "inputAudioTranscription": options.transcriptionConfig, "realtimeInputConfig": ["automaticActivityDetection": ["disabled": true]]]])
         let reply = try await Self.read(socket)
         trace("setup reply \(Self.describe(reply))")
         guard reply["setupComplete"] != nil else { throw GeminiError.protocolFailure }
@@ -180,9 +198,9 @@ actor GeminiTranscriber: StreamingTranscriber {
         self.connect = connect
     }
 
-    var language: DictationLanguage = .english {
+    var options = RecognitionOptions() {
         didSet {
-            if oldValue != language, next != nil { warm() }
+            if oldValue != options, next != nil { warm() }
         }
     }
 
@@ -246,8 +264,8 @@ actor GeminiTranscriber: StreamingTranscriber {
         next = makeSession()
     }
 
-    private func makeSession(for requested: DictationLanguage? = nil) -> (session: GeminiTranscriber, ready: Task<Void, Error>) {
-        let session = GeminiTranscriber(language: requested ?? language)
+    private func makeSession(for requested: RecognitionOptions? = nil) -> (session: GeminiTranscriber, ready: Task<Void, Error>) {
+        let session = GeminiTranscriber(options: requested ?? options)
         let ready = Task { [weak self, connect] in
             do {
                 try await connect(session)
@@ -295,13 +313,13 @@ actor GeminiTranscriber: StreamingTranscriber {
 
     /// Hands out the idle session (still connecting is fine: audio queues behind `ready`) and warms a replacement.
     /// `wasWarm` reports whether it was already connected at the keypress.
-    func take(for requested: DictationLanguage? = nil) async -> (session: GeminiTranscriber, ready: Task<Void, Error>, wasWarm: Bool) {
+    func take(for requested: RecognitionOptions? = nil) async -> (session: GeminiTranscriber, ready: Task<Void, Error>, wasWarm: Bool) {
         consecutiveFailures = 0
         nextRetryAt = .distantPast
         // Claim the session before yielding. Sleep, lock and other callers can only touch its replacement.
-        let mode = requested ?? language
+        let mode = requested ?? options
         let current: (session: GeminiTranscriber, ready: Task<Void, Error>)
-        if mode == language {
+        if mode == options {
             current = next ?? makeSession()
             next = nil
             warm()

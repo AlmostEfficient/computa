@@ -248,3 +248,29 @@ import CaptureRing
     #expect(!first.ready.isCancelled)
     #expect(!claimed.ready.isCancelled)
 }
+
+@Test func englishDictationRejectsForeignGuesses() {
+    #expect(DictationLanguage.english.transcriptionConfig["languageCodes"] == ["en-US"])
+    #expect(DictationLanguage.automatic.transcriptionConfig.isEmpty)
+    for text in ["。", "।", "नमस्ते", "こんにちは", "你好", "Hello 世界", "ありがとうございます。", "Esta es una frase escrita completamente en español."] {
+        #expect(!DictationLanguage.english.accepts(text))
+        #expect(DictationLanguage.automatic.accepts(text))
+    }
+    for text in ["Yes", "No.", "Hello!", "OK", "Computa", "Stop", "Thanks", "123", "Please meet José at the café.", "Let’s go with Quill."] {
+        #expect(DictationLanguage.english.accepts(text))
+    }
+}
+
+@Test @MainActor func languageChangeReplacesOnlyIdleSession() async throws {
+    let pool = GeminiWarmPool { _ in try Task.checkCancellation() }
+    let first = await pool.take()
+    pool.language = .automatic
+    let second = await pool.take()
+    pool.language = .english
+    let third = await pool.take()
+    pool.setSuspended(true)
+    #expect(first.session.language == .english)
+    #expect(second.session.language == .automatic)
+    #expect(third.session.language == .english)
+    for task in [first.ready, second.ready, third.ready] { try await task.value }
+}

@@ -95,6 +95,12 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if model.page == .dictation {
+                        SettingsGroup("Language") {
+                            Toggle("Multilingual dictation", isOn: $model.multilingual)
+                                .toggleStyle(.switch).controlSize(.small)
+                            Text(model.multilingual ? "Automatically detect the spoken language." : "English only. Computa skips results that look like another language.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
                         hotkeySection
                         dictationSection
                     } else if model.page == .permissions {

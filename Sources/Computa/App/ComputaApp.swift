@@ -71,6 +71,7 @@ private struct MenuContent: View {
         Divider()
         Button("Open History", systemImage: "text.alignleft") { open(.history) }
         Button("Dictation Settings…", systemImage: "slider.horizontal.3") { open(.dictation) }
+        Toggle("Multilingual dictation", isOn: $model.multilingual)
         Menu("Visualizer", systemImage: "waveform") {
             Picker("Style", selection: $style) {
                 ForEach(VisualizerStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -127,6 +128,12 @@ private struct MenuContent: View {
     private let capture = AudioCapture()
     private let hotkey = Hotkey()
     private let pool = GeminiWarmPool()
+    var multilingual = UserDefaults.standard.bool(forKey: "multilingual") {
+        didSet {
+            UserDefaults.standard.set(multilingual, forKey: "multilingual")
+            pool.language = multilingual ? .automatic : .english
+        }
+    }
     private var keyHost: UInt64 = 0
     private var eventToTapMS: Double?
     private var startReturnMS = 0.0
@@ -168,6 +175,7 @@ private struct MenuContent: View {
 
     init(history: TranscriptHistory = TranscriptHistory()) {
         self.history = history
+        pool.language = multilingual ? .automatic : .english
         capture.onConfigurationChanged = { [weak self] reason in
             self?.handleAudioConfigurationChange(reason: reason)
         }
@@ -397,7 +405,7 @@ private struct MenuContent: View {
         capture.beginDictation(keepPreRoll: wasRunning)
         startReturnMS = Self.ms(since: keyHost)
         recording = true
-        let dictation = Dictation(preRolled: wasRunning)
+        let dictation = Dictation(preRolled: wasRunning, language: pool.language)
         current = dictation
         updateBusy()
         overlay.show()
@@ -405,7 +413,7 @@ private struct MenuContent: View {
         if !measureOnly {
             status = "Listening…"
             dictation.sendTask = Task {
-                let taken = await pool.take()
+                let taken = await pool.take(for: dictation.language)
                 dictation.session = taken.session; dictation.wasWarm = taken.wasWarm
                 try await taken.ready.value
                 try await taken.session.begin()
@@ -521,7 +529,7 @@ private struct MenuContent: View {
                 trace("stream failed: \(error); replaying")
                 await dictation.session?.cancel()
                 if !dictation.cancelled {
-                    let replay = GeminiTranscriber(), audio = dictation.audio
+                    let replay = GeminiTranscriber(language: dictation.language), audio = dictation.audio
                     let replayTimeout = min(45.0, max(Self.replaySeconds, 12.0 + Double(audio.count) / 64_000.0))
                     text = try? await Self.deadline(replayTimeout, onTimeout: { Task { await replay.cancel() } }) {
                         try await Self.replay(audio, on: replay)
@@ -537,7 +545,12 @@ private struct MenuContent: View {
             trial.releaseToTextMS = Self.ms(since: releaseHost)
             trace("final text (\(trial.releaseToTextMS.map { Int($0) } ?? -1) ms, warm \(String(describing: dictation.wasWarm)), fallback \(trial.fallback == true)): \(text ?? "<none>")")
             if let text {
-                let final = VocabularyEntry.apply(vocabulary, to: text)
+                guard let cleaned = Transcript.cleaned(text), dictation.language.accepts(cleaned) else {
+                    status = dictation.language == .english ? "No clear English detected" : "No speech detected"
+                    log(trial)
+                    return
+                }
+                let final = VocabularyEntry.apply(vocabulary, to: cleaned)
                 history.add(final)
                 status = skipInsert ? "Transcribed (insertion off)" : Inserter.insert(final, into: nil)
             }
@@ -757,6 +770,7 @@ struct StallWatchdog {
 @MainActor final class Dictation {
     static let streamBatchBytes = 3_200   // 100 ms of 16 kHz mono PCM16
     let startedAt = Date()
+    let language: DictationLanguage
     let preRolled: Bool
     var session: GeminiTranscriber?
     var wasWarm: Bool?
@@ -771,7 +785,8 @@ struct StallWatchdog {
     var receivedCallbacks = false
     private(set) var cancelled = false
 
-    init(preRolled: Bool) {
+    init(preRolled: Bool, language: DictationLanguage = .english) {
+        self.language = language
         self.preRolled = preRolled
         (self.chunks, self.continuation) = AsyncStream.makeStream(of: Data.self)
     }

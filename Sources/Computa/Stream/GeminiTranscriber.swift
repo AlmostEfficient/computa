@@ -68,6 +68,7 @@ enum DictationLanguage: String, Sendable {
 struct RecognitionOptions: Equatable, Sendable {
     var language: DictationLanguage = .english
     var hints: [String] = []
+    var cleanup: Bool = false
 
     static func parseHints(_ raw: String) -> [String] {
         var seen = Set<String>()
@@ -77,10 +78,67 @@ struct RecognitionOptions: Equatable, Sendable {
         }
     }
 
-    var transcriptionConfig: [String: [String]] {
-        var config = language.transcriptionConfig
+    var transcriptionConfig: [String: Any] {
+        var config: [String: Any] = language.transcriptionConfig
         if !hints.isEmpty { config["customVocabulary"] = hints }
+        // SMART uses the same activityStart/activityEnd pair to clean the whole utterance.
+        if cleanup { config["mode"] = "SMART" }
         return config
+    }
+}
+
+/// A silent turn can end with ACTIVITY_END but no text or generationComplete.
+struct SpeechResponse {
+    private(set) var sawText = false
+    private(set) var ended = false
+    var awaitingFirstWordAfterEnd: Bool { ended && !sawText }
+
+    mutating func observe(_ message: [String: Any]) {
+        if let activity = message["voiceActivity"] as? [String: Any], activity["type"] as? String == "ACTIVITY_END" {
+            ended = true
+        }
+        guard !sawText, let content = message["serverContent"] as? [String: Any] else { return }
+        for key in ["inputTranscription", "interimInputTranscription"] {
+            if let segment = content[key] as? [String: Any], let text = segment["text"] as? String,
+               Transcript.cleaned(text) != nil {
+                sawText = true
+                break
+            }
+        }
+    }
+}
+
+/// Timeout policy for finalizing a transcription session after `activityEnd`.
+/// Replay bursts can stream interim updates for 10-30+ seconds on long recordings, so finalization
+/// must reset its stall timer on server progress while still enforcing a hard upper bound.
+struct FinalizationPolicy: Equatable, Sendable {
+    let stallSeconds: TimeInterval
+    let maxSeconds: TimeInterval
+    let allowSilentEmpty: Bool
+
+    static func live(audioBytes: Int) -> Self {
+        let audioSeconds = Double(audioBytes) / 32_000.0
+        return Self(
+            stallSeconds: 6.0,
+            maxSeconds: min(30.0, max(15.0, audioSeconds * 0.35 + 10.0)),
+            allowSilentEmpty: audioSeconds < 2.5
+        )
+    }
+
+    static func replay(audioBytes: Int) -> Self {
+        let audioSeconds = Double(audioBytes) / 32_000.0
+        return Self(
+            stallSeconds: 10.0,
+            maxSeconds: min(90.0, max(25.0, audioSeconds * 0.9 + 15.0)),
+            allowSilentEmpty: false
+        )
+    }
+
+    /// Outer deadline for the entire replay (connect + upload + finalize).
+    static func replayDeadlineSeconds(audioBytes: Int) -> TimeInterval {
+        let policy = replay(audioBytes: audioBytes)
+        let uploadAllowance = min(20.0, max(8.0, Double(audioBytes) / 160_000.0 + 6.0))
+        return policy.maxSeconds + uploadAllowance
     }
 }
 
@@ -89,13 +147,21 @@ struct RecognitionOptions: Equatable, Sendable {
 /// reports `state == .dead` so the caller can replace it instead of streaming into a dead socket.
 actor GeminiTranscriber: StreamingTranscriber {
     nonisolated let options: RecognitionOptions
-    init(options: RecognitionOptions = .init()) { self.options = options }
+    private var allowSilentEmpty: Bool
+    init(options: RecognitionOptions = .init(), allowSilentEmpty: Bool = true) {
+        self.options = options
+        self.allowSilentEmpty = allowSilentEmpty
+    }
 
     static let tokenEndpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta/auth_tokens")!
     static let socketEndpoint = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained")!
     static let sampleRate = 16_000
     private var socket: URLSessionWebSocketTask?
     private var reader: Task<String, Error>?
+    private var speechResponse = SpeechResponse()
+    private var silenceExpired = false
+    private var finishTimedOut = false
+    private var lastServerActivity = ContinuousClock.now
     enum State: Sendable { case connecting, ready, dead }
     private(set) var state = State.connecting
     nonisolated let createdAt = Date()
@@ -129,22 +195,50 @@ actor GeminiTranscriber: StreamingTranscriber {
         trace("setup reply \(Self.describe(reply))")
         guard reply["setupComplete"] != nil else { throw GeminiError.protocolFailure }
         state = .ready
+        lastServerActivity = .now
         // Read from the start so a server close or goAway while idle marks the session dead.
         reader = Task {
             do {
                 var transcript = ""
+                var silenceTimer: Task<Void, Never>?
+                defer { silenceTimer?.cancel() }
                 while !Task.isCancelled {
                     let message = try await Self.read(socket)
+                    self.noteServerActivity()
                     trace("recv \(Self.describe(message))")
-                    if message["error"] != nil || message["goAway"] != nil { throw GeminiError.closed }
+                    if message["error"] != nil {
+                        netLog.error("Gemini Live returned server error payload")
+                        throw GeminiError.closed
+                    }
+                    if message["goAway"] != nil {
+                        netLog.notice("Gemini Live sent goAway")
+                        throw GeminiError.closed
+                    }
+                    speechResponse.observe(message)
+                    if self.allowSilentEmpty, speechResponse.awaitingFirstWordAfterEnd, silenceTimer == nil {
+                        // Give a delayed first word time to arrive. An acknowledged empty turn on a
+                        // short live utterance is a successful empty result, not a replay trigger.
+                        silenceTimer = Task {
+                            do { try await Task.sleep(for: .milliseconds(2000)) } catch { return }
+                            guard self.allowSilentEmpty, self.speechResponse.awaitingFirstWordAfterEnd else { return }
+                            self.silenceExpired = true
+                            socket.cancel(with: .goingAway, reason: nil)
+                        }
+                    }
                     guard let content = message["serverContent"] as? [String: Any] else { continue }
                     if let input = content["inputTranscription"] as? [String: Any], let text = input["text"] as? String { transcript += text }
                     if content["turnComplete"] as? Bool == true || content["generationComplete"] as? Bool == true { return transcript }
                 }
                 throw CancellationError()
-            } catch { trace("reader ended: \(error)"); self.markDead(); throw error }
+            } catch {
+                self.markDead()
+                if silenceExpired { return "" }
+                if finishTimedOut { throw GeminiError.timeout }
+                throw error
+            }
         }
     }
+    private func noteServerActivity() { lastServerActivity = .now }
     private func markDead() { state = .dead }
     func begin() async throws {
         trace("begin (state \(state))")
@@ -176,9 +270,31 @@ actor GeminiTranscriber: StreamingTranscriber {
         try await write(["realtimeInput": ["audio": ["data": pcm.base64EncodedString(), "mimeType": "audio/pcm;rate=\(Self.sampleRate)"]]])
     }
     func finish() async throws -> Final {
+        try await finish(policy: FinalizationPolicy(stallSeconds: 6.0, maxSeconds: 20.0, allowSilentEmpty: allowSilentEmpty))
+    }
+    func finish(policy: FinalizationPolicy) async throws -> Final {
         guard let socket, let reader else { throw GeminiError.protocolFailure }
-        // The final normally arrives 0.3–0.6 s after activityEnd; don't let a silent server hold the UI.
-        let timeout = Task { try await Task.sleep(for: .seconds(4)); socket.cancel(with: .goingAway, reason: nil) }
+        guard state == .ready else { throw GeminiError.closed }
+        allowSilentEmpty = policy.allowSilentEmpty
+        let started = ContinuousClock.now
+        lastServerActivity = started
+        let stallDuration = Duration.seconds(policy.stallSeconds)
+        let maxDuration = Duration.seconds(policy.maxSeconds)
+        // Watchdog resets on server progress (interim updates) while enforcing a hard cap.
+        let timeout = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(250))
+                let now = ContinuousClock.now
+                let stalled = (now - self.lastServerActivity) >= stallDuration
+                let expired = (now - started) >= maxDuration
+                if stalled || expired {
+                    netLog.error("Gemini finish timed out (stalled=\(stalled), expired=\(expired), stallLimit=\(policy.stallSeconds, format: .fixed(precision: 1))s, maxLimit=\(policy.maxSeconds, format: .fixed(precision: 1))s)")
+                    self.finishTimedOut = true
+                    socket.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+            }
+        }
         defer { timeout.cancel(); socket.cancel(with: .normalClosure, reason: nil); state = .dead }
         trace("activityEnd sent")
         try await write(["realtimeInput": ["activityEnd": [:]]])
@@ -327,7 +443,9 @@ actor GeminiTranscriber: StreamingTranscriber {
             current = makeSession(for: mode)
         }
         let state = await current.session.state
-        if state == .dead {
+        if state == .dead || Date().timeIntervalSince(current.session.createdAt) > Self.maxAge {
+            current.ready.cancel()
+            await current.session.cancel()
             let replacement = makeSession(for: mode)
             return (replacement.session, replacement.ready, false)
         }

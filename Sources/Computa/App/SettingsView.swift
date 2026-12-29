@@ -20,6 +20,7 @@ enum AppPage: String, CaseIterable {
 
 struct SettingsView: View {
     @Bindable var model: AppModel
+    @Environment(\.openWindow) private var openWindow
     @State private var hints = ""
     @AppStorage("visualizerStyle") private var style = VisualizerStyle.midnight
     private var needsSetup: Bool {
@@ -74,7 +75,10 @@ struct SettingsView: View {
         }
         .frame(minWidth: 740, minHeight: 520)
         .tint(.teal)
-        .onAppear { NSApp.activate(); model.refreshPermissions() }
+        .onAppear {
+            model.onOpenHistory = { openWindow(id: "main"); NSApp.activate() }
+            NSApp.activate(); model.refreshPermissions(); model.refreshEndgameHealth()
+        }
         .onDisappear { stopDebugging() }
         .onChange(of: model.page) { stopDebugging() }
     }
@@ -96,7 +100,12 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if model.page == .dictation {
-                        SettingsGroup("Language") {
+                        SettingsGroup("Transcription") {
+                            Toggle("Clean up dictation", isOn: $model.cleanup)
+                                .toggleStyle(.switch).controlSize(.small)
+                            Text("Gemini removes fillers and follows spoken corrections. Turn this off to keep intentional repetitions.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            Divider().padding(.vertical, 4)
                             Toggle("Multilingual dictation", isOn: $model.multilingual)
                                 .toggleStyle(.switch).controlSize(.small)
                             Text(model.multilingual ? "Automatically detect the spoken language." : "English only. Computa skips results that look like another language.")
@@ -115,6 +124,7 @@ struct SettingsView: View {
                                 Text("Use up to 1,000 hints.").foregroundStyle(.orange)
                             }
                         }
+                        backupSection
                         hotkeySection
                         dictationSection
                     } else if model.page == .permissions {
@@ -153,6 +163,29 @@ struct SettingsView: View {
                 }.buttonStyle(.plain).accessibilityLabel(option.rawValue)
                     .accessibilityAddTraits(style == option ? .isSelected : [])
             }
+        }
+    }
+
+    private var backupSection: some View {
+        SettingsGroup("Smart Failover & Endgame Backup") {
+            Toggle("Race Endgame GPU backup after 1 second", isOn: $model.endgameBackupEnabled)
+                .toggleStyle(.switch).controlSize(.small)
+            Text("If Gemini takes over 1 second or errors, Computa races the permanent GPU model on endgame in parallel and falls back to cloud batch if needed. Every dictation is saved to disk until transcribed and heals automatically after outages.")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(model.endgameHealth.ready ? Color.green : model.checkingEndgame ? .orange : .secondary)
+                    .frame(width: 8, height: 8)
+                Text(model.endgameHealth.ready
+                     ? "Endgame GPU ready (\(model.endgameHealth.model ?? "Whisper"))"
+                     : model.checkingEndgame ? "Checking Endgame GPU…" : "Endgame GPU off (running cloud-only)")
+                    .font(.callout)
+                Spacer()
+                Button("Check Now") { model.refreshEndgameHealth() }
+                    .controlSize(.small)
+                    .disabled(model.checkingEndgame)
+            }
+            .padding(.top, 2)
         }
     }
 

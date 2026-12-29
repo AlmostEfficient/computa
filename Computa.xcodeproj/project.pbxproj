@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0EDF3992334AC6E56B4D1AE1 /* BackupTranscribers.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADD5552F9C0C8BBE0F3F2D7D /* BackupTranscribers.swift */; };
 		1CFF62E72EE6393E56D2B498 /* Focus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DA817A936D0A04882C1F93 /* Focus.swift */; };
 		1FD4FEE912B8A8A4072E75B6 /* TranscriptHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 376D22EF791048E2DEB2F683 /* TranscriptHistory.swift */; };
 		2279682AF30356573EB3ED81 /* CaptureRing.c in Sources */ = {isa = PBXBuildFile; fileRef = C1D6F9CBB6EDAF4AEC85CBE4 /* CaptureRing.c */; };
@@ -17,6 +18,7 @@
 		7D928A8C50D90EED29F98943 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E50993135C61B9D74B6263F /* SettingsView.swift */; };
 		8C27D2169849ED31A7C2FE78 /* Telemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09D0682A909B728B9BC26DA7 /* Telemetry.swift */; };
 		8FB38202555EE6FE396E5E56 /* AudioCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FB1C95E5C3A72E162D414E4 /* AudioCapture.swift */; };
+		A6CB4D075B70808A6004FC07 /* TranscriptionRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09F61FF7B620260D1D4260DA /* TranscriptionRouter.swift */; };
 		AC87475F59529DB13539DAD1 /* module.modulemap in CopyFiles */ = {isa = PBXBuildFile; fileRef = 3981599795410912C0B884B9 /* module.modulemap */; };
 		ACAC68E180DE19634719A23B /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4610FACCF2F69F283306B345 /* HistoryView.swift */; };
 		C3F1FAE4F64387755E7AAFC5 /* StreamingTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85B003384A3304C3FEC15375 /* StreamingTranscriber.swift */; };
@@ -52,6 +54,7 @@
 
 /* Begin PBXFileReference section */
 		09D0682A909B728B9BC26DA7 /* Telemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Telemetry.swift; sourceTree = "<group>"; };
+		09F61FF7B620260D1D4260DA /* TranscriptionRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionRouter.swift; sourceTree = "<group>"; };
 		376D22EF791048E2DEB2F683 /* TranscriptHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptHistory.swift; sourceTree = "<group>"; };
 		3981599795410912C0B884B9 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.module-map"; path = module.modulemap; sourceTree = "<group>"; };
 		3E50993135C61B9D74B6263F /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -65,6 +68,7 @@
 		8B79C8989A7C557ACD48C0A8 /* GeminiTranscriber.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeminiTranscriber.swift; sourceTree = "<group>"; };
 		960EA941E7CBE70FB6345B39 /* libCaptureRing.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libCaptureRing.a; sourceTree = BUILT_PRODUCTS_DIR; };
 		A8B17AFDC5D3D1644C82B8D0 /* CaptureRing.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CaptureRing.h; sourceTree = "<group>"; };
+		ADD5552F9C0C8BBE0F3F2D7D /* BackupTranscribers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupTranscribers.swift; sourceTree = "<group>"; };
 		C1D6F9CBB6EDAF4AEC85CBE4 /* CaptureRing.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = CaptureRing.c; sourceTree = "<group>"; };
 		D9F764A26409E45598F9D853 /* Overlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Overlay.swift; sourceTree = "<group>"; };
 		E6D29712628D1D562CEFD262 /* ComputaApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputaApp.swift; sourceTree = "<group>"; };
@@ -199,8 +203,10 @@
 		EA27994410E4BB1B0272F4E2 /* Stream */ = {
 			isa = PBXGroup;
 			children = (
+				ADD5552F9C0C8BBE0F3F2D7D /* BackupTranscribers.swift */,
 				8B79C8989A7C557ACD48C0A8 /* GeminiTranscriber.swift */,
 				85B003384A3304C3FEC15375 /* StreamingTranscriber.swift */,
+				09F61FF7B620260D1D4260DA /* TranscriptionRouter.swift */,
 			);
 			path = Stream;
 			sourceTree = "<group>";
@@ -304,6 +310,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8FB38202555EE6FE396E5E56 /* AudioCapture.swift in Sources */,
+				0EDF3992334AC6E56B4D1AE1 /* BackupTranscribers.swift in Sources */,
 				F028EFE58382219B3A236D20 /* ComputaApp.swift in Sources */,
 				1CFF62E72EE6393E56D2B498 /* Focus.swift in Sources */,
 				41FB40A41F19F492F7633FF4 /* GeminiTranscriber.swift in Sources */,
@@ -315,6 +322,7 @@
 				C3F1FAE4F64387755E7AAFC5 /* StreamingTranscriber.swift in Sources */,
 				8C27D2169849ED31A7C2FE78 /* Telemetry.swift in Sources */,
 				1FD4FEE912B8A8A4072E75B6 /* TranscriptHistory.swift in Sources */,
+				A6CB4D075B70808A6004FC07 /* TranscriptionRouter.swift in Sources */,
 				F21C89995E05D1A4239951F2 /* Vocabulary.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

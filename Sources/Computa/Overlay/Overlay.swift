@@ -4,11 +4,17 @@ import SwiftUI
 /// Floating dictation pill. Appears instantly (no entrance animation), leaves with a ~120 ms fade.
 /// Never takes focus: the user's text field stays key while they talk.
 @MainActor @Observable final class OverlayModel {
-    enum Phase { case listening, transcribing }
+    enum Phase: Equatable {
+        case listening
+        case transcribing(String = "Transcribing…")
+        case error(String)
+        case info(String)
+    }
     var phase = Phase.listening
     /// Newest level first; drawn as a ripple from the centre bar outwards.
     var history = [Float](repeating: 0, count: 24)
     var onCancel: () -> Void = {}
+    var onErrorTap: () -> Void = {}
     private var smoothed: Float = 0
     func push(_ level: Float) {
         // Fast attack, slow release, so speech reads as movement rather than flicker.
@@ -26,11 +32,13 @@ private final class OverlayPanel: NSPanel {
 @MainActor final class OverlayController {
     let model = OverlayModel()
     private let panel: OverlayPanel
-    private static let size = NSSize(width: 216, height: 48)
+    private static let normalSize = NSSize(width: 216, height: 48)
+    private static let errorSize = NSSize(width: 288, height: 48)
     private var hiding = false
+    private var autoHideTask: Task<Void, Never>?
 
     init() {
-        panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: Self.size),
+        panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: Self.normalSize),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -42,24 +50,57 @@ private final class OverlayPanel: NSPanel {
         panel.isMovable = false
         panel.animationBehavior = .none
         let host = NSHostingView(rootView: OverlayView(model: model))
-        host.frame = NSRect(origin: .zero, size: Self.size)
+        host.frame = NSRect(origin: .zero, size: Self.normalSize)
+        host.autoresizingMask = [.width, .height]
         panel.contentView = host
     }
 
-    func show() {
-        hiding = false
-        model.reset()
-        // Bottom centre of the screen the pointer is on.
+    private func position(size: NSSize) {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         if let area = screen?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: (area.midX - Self.size.width / 2).rounded(), y: area.minY + 28))
+            panel.setFrame(NSRect(x: (area.midX - size.width / 2).rounded(), y: area.minY + 28,
+                                  width: size.width, height: size.height), display: true)
         }
+    }
+
+    func show() {
+        autoHideTask?.cancel(); autoHideTask = nil
+        hiding = false
+        model.reset()
+        position(size: Self.normalSize)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
     }
 
+    func showError(_ message: String, duration: TimeInterval = 4.5) {
+        autoHideTask?.cancel(); autoHideTask = nil
+        hiding = false
+        model.phase = .error(message)
+        position(size: Self.errorSize)
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        autoHideTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+            self?.hide()
+        }
+    }
+
+    func showInfo(_ message: String, duration: TimeInterval = 3.0) {
+        autoHideTask?.cancel(); autoHideTask = nil
+        hiding = false
+        model.phase = .info(message)
+        position(size: Self.errorSize)
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        autoHideTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+            self?.hide()
+        }
+    }
+
     func hide() {
+        autoHideTask?.cancel(); autoHideTask = nil
         guard panel.isVisible, !hiding else { return }
         hiding = true
         NSAnimationContext.runAnimationGroup({ context in
@@ -102,18 +143,36 @@ private struct OverlayView: View {
     @AppStorage("visualizerStyle") private var style = VisualizerStyle.midnight
 
     var body: some View {
-        Visualizer(style: style, history: model.history, listening: model.phase == .listening,
-                   cancel: model.onCancel)
+        Visualizer(style: style, history: model.history, phase: model.phase,
+                   cancel: model.onCancel, onErrorTap: model.onErrorTap)
     }
 }
 
 struct Visualizer: View {
     let style: VisualizerStyle
     let history: [Float]
-    var listening = true
+    var phase: OverlayModel.Phase = .listening
     var cancel: (() -> Void)?
+    var onErrorTap: (() -> Void)?
     @State private var hovering = false
 
+    private var isError: Bool {
+        if case .error = phase { return true }
+        return false
+    }
+    private var isBanner: Bool {
+        switch phase {
+        case .error, .info: true
+        case .listening, .transcribing: false
+        }
+    }
+    private var accent: Color {
+        switch phase {
+        case .error: .orange
+        case .info: .green
+        case .listening, .transcribing: style.colors[0]
+        }
+    }
     private var ink: Color { style == .mist ? .black : .white }
     private var surface: Color {
         switch style {
@@ -125,17 +184,26 @@ struct Visualizer: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: listening ? "mic.fill" : "text.alignleft")
+            Image(systemName: iconName)
                 .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(style.colors[0])
+                .foregroundStyle(accent)
                 .frame(width: 28, height: 28)
-                .background(style.colors[0].opacity(0.13), in: Circle())
-                .accessibilityLabel(listening ? "Listening" : "Transcribing")
+                .background(accent.opacity(0.15), in: Circle())
+                .accessibilityLabel(iconLabel)
             Group {
-                if listening {
+                switch phase {
+                case .listening:
                     wave
-                } else {
-                    Text("Transcribing…").font(.system(size: 13, weight: .medium))
+                case .transcribing(let label):
+                    Text(label).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                case .error(let message), .info(let message):
+                    if let onErrorTap {
+                        Button(action: onErrorTap) {
+                            Text(message).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                        }.buttonStyle(.plain)
+                    } else {
+                        Text(message).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -143,18 +211,36 @@ struct Visualizer: View {
                 Button(action: cancel) { closeIcon }
                     .buttonStyle(.plain)
                     .onHover { hovering = $0 }
-                    .help("Cancel dictation")
-                    .accessibilityLabel("Cancel dictation")
+                    .help(isBanner ? "Dismiss" : "Cancel dictation")
+                    .accessibilityLabel(isBanner ? "Dismiss" : "Cancel dictation")
             } else { closeIcon }
         }
-        .foregroundStyle(ink.opacity(0.9))
+        .foregroundStyle(ink.opacity(0.92))
         .padding(.horizontal, 10)
-        .frame(width: 216, height: 48)
-        .background(LinearGradient(colors: [style.colors[0].opacity(0.09), .clear],
+        .frame(width: isBanner ? 288 : 216, height: 48)
+        .background(LinearGradient(colors: [accent.opacity(isBanner ? 0.16 : 0.09), .clear],
                                    startPoint: .topLeading, endPoint: .bottomTrailing))
         .background(surface)
         .clipShape(Capsule())
-        .overlay(Capsule().strokeBorder(ink.opacity(0.13)))
+        .overlay(Capsule().strokeBorder(isError ? Color.orange.opacity(0.45) : isBanner ? Color.green.opacity(0.4) : ink.opacity(0.13)))
+    }
+
+    private var iconName: String {
+        switch phase {
+        case .listening: "mic.fill"
+        case .transcribing: "text.alignleft"
+        case .error: "exclamationmark.triangle.fill"
+        case .info: "checkmark.circle.fill"
+        }
+    }
+
+    private var iconLabel: String {
+        switch phase {
+        case .listening: "Listening"
+        case .transcribing: "Transcribing"
+        case .error: "Error"
+        case .info: "Recovered"
+        }
     }
 
     private var closeIcon: some View {

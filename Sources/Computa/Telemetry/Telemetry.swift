@@ -15,7 +15,14 @@ struct Trial: Codable {
     let droppedFrames: UInt64
     var warmSession: Bool?
     var fallback: Bool?
-    /// Key release → final text available (before insertion).
+    var cleanup: Bool?
+    var provider: String?
+    var hedged: Bool?
+    /// Key release → all queued audio sent, just before requesting the final transcript.
+    var releaseToFinishRequestMS: Double?
+    /// Key release → paste command posted. The destination may process it later.
+    var releaseToPasteCommandMS: Double?
+    /// Key release → final text available (before insertion), or terminal failure.
     var releaseToTextMS: Double?
 }
 enum Statistics {

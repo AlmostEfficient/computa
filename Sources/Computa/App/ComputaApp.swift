@@ -47,12 +47,25 @@ private struct MenuContent: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let recent = Array(model.history.items.prefix(12))
-        Label(model.status, systemImage: model.recording ? "waveform" : "mic")
+        let completed = model.history.items.filter { !$0.hasSavedAudio }
+        let failed = model.history.items.filter(\.isFailed)
+        let recent = Array(completed.prefix(12))
+        Label(model.status, systemImage: model.recording ? "waveform" : !failed.isEmpty ? "exclamationmark.triangle" : "mic")
         if model.busy {
             Button("Cancel Dictation", systemImage: "xmark.circle") { model.cancel() }
         } else if !model.ready {
             Button("Set Up Permissions…", systemImage: "lock.shield") { open(.permissions) }
+        }
+        if let latestFailed = failed.first {
+            Divider()
+            Button(failed.count == 1 ? "Retry Failed Dictation" : "Retry Latest Failed (\(failed.count) saved)",
+                   systemImage: "arrow.clockwise.circle") {
+                model.retry(latestFailed)
+            }
+            .disabled(model.retryingIDs.contains(latestFailed.id))
+            if failed.count > 1 {
+                Button("View Saved Recordings…", systemImage: "exclamationmark.triangle") { open(.history) }
+            }
         }
         Divider()
         Section("Copy recent") {
@@ -71,6 +84,7 @@ private struct MenuContent: View {
         Divider()
         Button("Open History", systemImage: "text.alignleft") { open(.history) }
         Button("Dictation Settings…", systemImage: "slider.horizontal.3") { open(.dictation) }
+        Toggle("Clean up dictation", isOn: $model.cleanup)
         Toggle("Multilingual dictation", isOn: $model.multilingual)
         Menu("Visualizer", systemImage: "waveform") {
             Picker("Style", selection: $style) {
@@ -128,6 +142,22 @@ private struct MenuContent: View {
     private let capture = AudioCapture()
     private let hotkey = Hotkey()
     private let pool = GeminiWarmPool()
+    private let router = TranscriptionRouter()
+    private let endgame = EndgameTranscriber()
+    var endgameBackupEnabled = UserDefaults.standard.object(forKey: "endgameBackupEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(endgameBackupEnabled, forKey: "endgameBackupEnabled")
+            if endgameBackupEnabled { refreshEndgameHealth() }
+        }
+    }
+    var endgameHealth = EndgameTranscriber.Health.unavailable
+    var checkingEndgame = false
+    var cleanup = UserDefaults.standard.bool(forKey: "cleanup") {
+        didSet {
+            UserDefaults.standard.set(cleanup, forKey: "cleanup")
+            pool.options.cleanup = cleanup
+        }
+    }
     var recognitionHints = UserDefaults.standard.string(forKey: "recognitionHints") ?? "" {
         didSet {
             UserDefaults.standard.set(recognitionHints, forKey: "recognitionHints")
@@ -151,16 +181,36 @@ private struct MenuContent: View {
     private var finishing: Bool { !finishingDictations.isEmpty }
     /// Recording or still transcribing: the menu offers Cancel.
     var busy = false
+    /// Failed history entries currently being retried.
+    var retryingIDs: Set<Transcript.ID> = []
+    private var healingTask: Task<Void, Never>?
+    var onOpenHistory: (() -> Void)?
     let history: TranscriptHistory
     var page = AppPage.history
     func copy(_ transcript: Transcript) {
+        guard !transcript.hasSavedAudio else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(transcript.text, forType: .string)
         status = "Copied transcript"
     }
+    func deleteTranscript(_ id: Transcript.ID) {
+        history.delete(id)
+    }
+    func clearHistory() {
+        healingTask?.cancel(); healingTask = nil
+        history.clear()
+    }
+    private func openHistoryWindow() {
+        page = .history
+        if let onOpenHistory {
+            onOpenHistory()
+        } else {
+            NSApp.activate()
+            NSApp.windows.first { $0.title == "Computa" }?.makeKeyAndOrderFront(nil)
+        }
+    }
     private func updateBusy() { busy = current != nil || finishing }
     private var drainTask: Task<Void, Never>?
-    private var releaseTask: Task<Void, Never>?
     private var reconfigureTask: Task<Void, Never>?
     private var poolStarted = false
     private var selfTesting = false
@@ -181,6 +231,7 @@ private struct MenuContent: View {
 
     init(history: TranscriptHistory = TranscriptHistory()) {
         self.history = history
+        pool.options.cleanup = cleanup
         pool.options.hints = RecognitionOptions.parseHints(recognitionHints)
         pool.options.language = multilingual ? .automatic : .english
         capture.onConfigurationChanged = { [weak self] reason in
@@ -200,7 +251,11 @@ private struct MenuContent: View {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.ready, !self.measureOnly { self.pool.setSuspended(false) }
+                if self.ready, !self.measureOnly {
+                    self.pool.setSuspended(false)
+                    self.refreshEndgameHealth()
+                    self.scheduleSelfHealing(immediate: true)
+                }
                 if self.micGranted, self.current == nil {
                     self.idleTask?.cancel(); self.idleTask = nil
                     self.warmUntil = .distantPast
@@ -233,7 +288,16 @@ private struct MenuContent: View {
                 self.pool.setSuspended(false)
             }
         }
-        overlay.model.onCancel = { [weak self] in self?.cancel() }
+        overlay.model.onCancel = { [weak self] in
+            guard let self else { return }
+            if self.current != nil || self.finishing { self.cancel() }
+            else { self.overlay.hide() }
+        }
+        overlay.model.onErrorTap = { [weak self] in
+            guard let self else { return }
+            self.overlay.hide()
+            self.openHistoryWindow()
+        }
         hotkey.onEscape = { [weak self] in
             guard let self, self.current != nil || self.finishing else { return false }
             self.cancel(); return true
@@ -317,7 +381,12 @@ private struct MenuContent: View {
     private func setUp() {
         guard !ready else { return }
         do { try capture.prepare() } catch { setupFailed = true; status = "Microphone setup failed: \(error.localizedDescription) Pick a built-in or USB mic, then Retry."; return }
-        if !poolStarted && !measureOnly { pool.start(); poolStarted = true }
+        if !poolStarted && !measureOnly {
+            pool.start(); poolStarted = true
+            refreshEndgameHealth()
+            // Recover any recordings left pending/failed across an earlier crash or outage.
+            scheduleSelfHealing(immediate: true)
+        }
         ready = true
         status = idleStatus
         if hotkey.mode == .none && !hotkey.install() { status = "Microphone ready. Grant Input Monitoring for the hotkey." }
@@ -420,13 +489,29 @@ private struct MenuContent: View {
         if !measureOnly {
             status = "Listening…"
             dictation.sendTask = Task {
-                let taken = await pool.take(for: dictation.options)
-                dictation.session = taken.session; dictation.wasWarm = taken.wasWarm
-                try await taken.ready.value
-                try await taken.session.begin()
-                for await chunk in dictation.chunks {
-                    try Task.checkCancellation()
-                    try await taken.session.send(pcm: chunk)
+                var session: GeminiTranscriber?
+                do {
+                    for await chunk in dictation.chunks {
+                        try Task.checkCancellation()
+                        if session == nil {
+                            let taken = await pool.take(for: dictation.options)
+                            if Task.isCancelled || dictation.cancelled {
+                                taken.ready.cancel()
+                                await taken.session.cancel()
+                                throw CancellationError()
+                            }
+                            dictation.session = taken.session; dictation.wasWarm = taken.wasWarm
+                            try await taken.ready.value
+                            try await taken.session.begin()
+                            session = taken.session
+                        }
+                        try await session!.send(pcm: chunk)
+                    }
+                } catch {
+                    if !(error is CancellationError) && !dictation.cancelled {
+                        dictation.streamBroken = true
+                    }
+                    throw error
                 }
             }
         } else { status = "Measuring • audio discarded" }
@@ -464,7 +549,6 @@ private struct MenuContent: View {
 
     /// Ends the recording. The mic stays warm (if enabled) for the next dictation.
     private func stopRecording() {
-        releaseTask?.cancel(); releaseTask = nil
         drainTask?.cancel(); drainTask = nil
         if let current, !measureOnly {
             current.pump(capture.drainPCM16(final: true), flush: true)
@@ -477,23 +561,12 @@ private struct MenuContent: View {
     }
 
     func keyUp(_ edge: KeyEdge?) {
-        guard let dictation = current, releaseTask == nil else { return }
-        let releaseHost = edge?.tapHost ?? mach_absolute_time()
-        if measureOnly || selfTesting { completeKeyUp(edge, releaseHost: releaseHost); return }
-        releaseTask = Task { [weak self, weak dictation] in
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-            guard let self, let dictation, self.current === dictation, !dictation.cancelled else { return }
-            self.releaseTask = nil
-            self.completeKeyUp(edge, releaseHost: releaseHost)
-        }
-    }
-
-    private func completeKeyUp(_ edge: KeyEdge?, releaseHost: UInt64) {
         guard let dictation = current else { return }
+        let releaseHost = edge?.tapHost ?? mach_absolute_time()
         let first = capture.firstHost
         let callbackCount = capture.callbacks
         stopRecording()
-        appLog.notice("Dictation ended: callbacks=\(callbackCount) received=\(dictation.receivedCallbacks) bytes=\(dictation.audio.count) peak=\(dictation.peak, format: .fixed(precision: 3))")
+        appLog.notice("Dictation ended: callbacks=\(callbackCount) received=\(dictation.receivedCallbacks) bytes=\(dictation.audio.count) skipped=\(dictation.skippedSilenceBytes) peak=\(dictation.peak, format: .fixed(precision: 3))")
         var trial = Trial(source: edge != nil ? "key" : selfTesting ? "selftest" : "manual",
                           condition: dictation.preRolled ? "warm-mic" : used ? "paused" : "cold", sampleRate: capture.sampleRate,
                           eventToTapMS: eventToTapMS, startReturnMS: startReturnMS,
@@ -510,7 +583,8 @@ private struct MenuContent: View {
             return
         }
         // Tap-tap with nothing said: don't wait on a server that has nothing to transcribe.
-        if Date().timeIntervalSince(dictation.startedAt) < 0.35 || dictation.peak < Self.speechLevel {
+        // The former 350 ms cutoff included 180 ms of recording after release.
+        if Date().timeIntervalSince(dictation.startedAt) < 0.17 || !dictation.hasSustainedAudio {
             dictation.discard()
             overlay.hide()
             status = "Nothing heard"
@@ -519,55 +593,263 @@ private struct MenuContent: View {
         finishingDictations.append(dictation)
         updateBusy()
         status = "Transcribing…"
-        overlay.model.phase = .transcribing
+        overlay.model.phase = .transcribing("Transcribing…")
         let vocabulary = vocabulary
+        let audio = dictation.audio
+        let audioSeconds = Double(audio.count) / 32_000.0
+        // Write-ahead journal: persist audio to disk BEFORE any network call so crashes,
+        // reboots, or outages can never discard a recording.
+        let journalEntry = history.beginPending(audio: audio, durationSeconds: audioSeconds)
+        dictation.journalID = journalEntry?.id
+        let endgameEnabled = endgameBackupEnabled
+        let primaryStreamHealthy = !dictation.streamBroken
+        let livePolicy = FinalizationPolicy.live(audioBytes: audio.count)
+        let sendTask = dictation.sendTask
         Task {
-            var text: String?
+            var outcome: TranscriptionOutcome?
+            var failureReason = "Connection or server error"
             do {
-                // Hard limit: a stalled socket can hold a send or receive open indefinitely, which
-                // used to leave the app on "Transcribing…" for good. Cancelling the session fails
-                // every pending call on it.
-                text = try await Self.deadline(Self.streamSeconds, onTimeout: { Task { await dictation.session?.cancel() } }) {
-                    try await dictation.sendTask?.value
-                    guard let session = dictation.session else { throw GeminiError.protocolFailure }
-                    return try await session.finish().text
-                }
-            } catch {
-                trace("stream failed: \(error); replaying")
-                await dictation.session?.cancel()
-                if !dictation.cancelled {
-                    let replay = GeminiTranscriber(options: dictation.options), audio = dictation.audio
-                    let replayTimeout = min(45.0, max(Self.replaySeconds, 12.0 + Double(audio.count) / 64_000.0))
-                    text = try? await Self.deadline(replayTimeout, onTimeout: { Task { await replay.cancel() } }) {
-                        try await Self.replay(audio, on: replay)
+                outcome = try await router.transcribe(
+                    audio: audio,
+                    options: dictation.options,
+                    endgameEnabled: endgameEnabled,
+                    hedgeDelaySeconds: Self.hedgeDelaySeconds,
+                    primaryStreamHealthy: primaryStreamHealthy,
+                    primaryLive: {
+                        try await Self.deadline(livePolicy.maxSeconds + 4.0, onTimeout: {
+                            Task { await dictation.session?.cancel() }
+                        }) {
+                            try await sendTask?.value
+                            guard let session = dictation.session else { throw GeminiError.protocolFailure }
+                            dictation.releaseToFinishRequestMS = Self.ms(since: releaseHost)
+                            return try await session.finish(policy: livePolicy).text
+                        }
+                    },
+                    onCancelPrimary: {
+                        Task { @MainActor in
+                            sendTask?.cancel()
+                            await dictation.session?.cancel()
+                        }
+                    },
+                    onStatusChange: { [weak self] label in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.finishingDictations.contains(where: { $0 === dictation }), !dictation.cancelled else { return }
+                            self.status = label
+                            if self.current == nil {
+                                self.overlay.model.phase = .transcribing(label)
+                            }
+                        }
                     }
-                    trial.fallback = true
-                }
+                )
+            } catch {
+                failureReason = Self.describeError(error)
+                appLog.error("All transcription routes failed (\(failureReason, privacy: .public)) for \(audio.count) bytes (\(audioSeconds, format: .fixed(precision: 1))s)")
             }
             finishingDictations.removeAll { $0 === dictation }
             updateBusy()
-            if current == nil && !finishing { overlay.hide() }
-            guard !dictation.cancelled else { return }
+            guard !dictation.cancelled else {
+                if let id = dictation.journalID { history.discardPending(id) }
+                if current == nil && !finishing { overlay.hide() }
+                return
+            }
+            trial.cleanup = dictation.options.cleanup
             trial.warmSession = dictation.wasWarm
+            trial.releaseToFinishRequestMS = dictation.releaseToFinishRequestMS
             trial.releaseToTextMS = Self.ms(since: releaseHost)
-            trace("final text (\(trial.releaseToTextMS.map { Int($0) } ?? -1) ms, warm \(String(describing: dictation.wasWarm)), fallback \(trial.fallback == true)): \(text ?? "<none>")")
-            if let text {
-                guard let cleaned = Transcript.cleaned(text), dictation.options.language.accepts(cleaned) else {
-                    status = dictation.options.language == .english ? "No clear English detected" : "No speech detected"
+            if let outcome {
+                trial.provider = outcome.provider.rawValue
+                trial.hedged = outcome.hedged
+                trial.fallback = outcome.fallback
+                guard let cleaned = Transcript.cleaned(outcome.text) else {
+                    if let id = dictation.journalID { history.discardPending(id) }
+                    status = "Nothing heard"
+                    if current == nil && !finishing {
+                        if audioSeconds >= 2.5 { overlay.showError("Nothing transcribed", duration: 3.0) }
+                        else { overlay.hide() }
+                    }
                     log(trial)
                     return
                 }
+                guard dictation.options.language.accepts(cleaned) else {
+                    if let id = dictation.journalID { history.discardPending(id) }
+                    let message = dictation.options.language == .english ? "No clear English detected" : "No speech detected"
+                    status = message
+                    if current == nil && !finishing { overlay.showError(message, duration: 3.0) }
+                    log(trial)
+                    return
+                }
+                if current == nil && !finishing { overlay.hide() }
                 let final = VocabularyEntry.apply(vocabulary, to: cleaned)
-                history.add(final)
-                status = skipInsert ? "Transcribed (insertion off)" : Inserter.insert(final, into: nil)
+                if let id = dictation.journalID {
+                    history.resolveFailed(id, with: final)
+                } else {
+                    history.add(final)
+                }
+                if skipInsert {
+                    status = "Transcribed via \(outcome.provider.label) (insertion off)"
+                } else {
+                    let insertOutcome = Inserter.insert(final, into: nil)
+                    if insertOutcome == "Inserted" { trial.releaseToPasteCommandMS = Self.ms(since: releaseHost) }
+                    status = outcome.fallback && insertOutcome == "Inserted"
+                        ? "Inserted via \(outcome.provider.label)"
+                        : insertOutcome
+                }
+            } else {
+                trial.fallback = true
+                if let id = dictation.journalID {
+                    history.markFailed(id, reason: failureReason)
+                    status = "All backends offline — audio saved, auto-retrying"
+                    if current == nil && !finishing { overlay.showError("Saved · Auto-retrying in background") }
+                    scheduleSelfHealing(immediate: false)
+                } else {
+                    status = "Transcription failed. Check your connection."
+                    if current == nil && !finishing { overlay.showError("Transcription failed") }
+                }
             }
-            else { status = "Transcription failed. Check your connection." }
             log(trial)
         }
     }
 
-    /// Level (0…1, −55…−10 dBFS) a dictation must reach at least once to count as speech (≈ −48 dBFS).
-    static let speechLevel: Float = 0.15
+    /// Probes the optional Endgame GPU backup server and updates router health accordingly.
+    func refreshEndgameHealth() {
+        guard !checkingEndgame else { return }
+        checkingEndgame = true
+        let client = endgame
+        Task {
+            let health = await client.checkHealth()
+            endgameHealth = health
+            checkingEndgame = false
+            if health.ready {
+                await router.markEndgameHealthy()
+            } else {
+                await router.markEndgameUnavailable()
+            }
+        }
+    }
+
+    /// Retries a saved failed/pending recording from History or the menu bar using the smart router.
+    func retry(_ item: Transcript) {
+        guard item.hasSavedAudio, !retryingIDs.contains(item.id) else { return }
+        guard let audio = history.loadAudio(for: item) else {
+            history.updateFailureReason(item.id, reason: "Saved recording file is missing")
+            status = "Saved recording could not be loaded"
+            return
+        }
+        retryingIDs.insert(item.id)
+        status = "Retrying saved dictation…"
+        let options = pool.options
+        let vocabulary = vocabulary
+        let endgameEnabled = endgameBackupEnabled
+        Task {
+            defer { retryingIDs.remove(item.id) }
+            do {
+                let outcome = try await router.transcribeSavedRecording(audio: audio, options: options, endgameEnabled: endgameEnabled)
+                let final = VocabularyEntry.apply(vocabulary, to: outcome.text)
+                if let resolved = history.resolveFailed(item.id, with: final) {
+                    copy(resolved)
+                    status = "Recovered via \(outcome.provider.label) & copied"
+                }
+            } catch {
+                let reason = Self.describeError(error)
+                history.updateFailureReason(item.id, reason: reason)
+                appLog.error("Manual retry failed (\(reason, privacy: .public))")
+                status = "Retry failed — audio still saved in History"
+            }
+        }
+    }
+
+    /// Continuous self-healing loop: whenever any saved recording exists in History (from a crash,
+    /// reboot, or temporary outage), periodically checks Endgame & cloud and resolves them automatically.
+    /// Stops completely when the queue is empty so idle CPU/network wakeups remain zero.
+    private func scheduleSelfHealing(immediate: Bool) {
+        guard !measureOnly else { return }
+        if immediate {
+            healingTask?.cancel(); healingTask = nil
+        } else if healingTask != nil {
+            return
+        }
+        healingTask = Task { [weak self] in
+            var delaySeconds = immediate ? 3 : 10
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(delaySeconds)) } catch { return }
+                guard let self else { return }
+                let activeIDs = Set(self.finishingDictations.compactMap(\.journalID))
+                let candidates = self.history.recoverableItems.filter { !activeIDs.contains($0.id) && !self.retryingIDs.contains($0.id) }
+                guard !candidates.isEmpty else {
+                    self.healingTask = nil
+                    return
+                }
+                if self.endgameBackupEnabled {
+                    let health = await self.endgame.checkHealth()
+                    self.endgameHealth = health
+                    if health.ready { await self.router.markEndgameHealthy() }
+                    else { await self.router.markEndgameUnavailable() }
+                }
+                var recoveredAny = false
+                for item in candidates.reversed() {
+                    guard !Task.isCancelled else { return }
+                    guard let audio = self.history.loadAudio(for: item) else {
+                        self.history.updateFailureReason(item.id, reason: "Saved recording file is missing")
+                        continue
+                    }
+                    self.retryingIDs.insert(item.id)
+                    do {
+                        let outcome = try await self.router.transcribeSavedRecording(
+                            audio: audio,
+                            options: self.pool.options,
+                            endgameEnabled: self.endgameBackupEnabled
+                        )
+                        let final = VocabularyEntry.apply(self.vocabulary, to: outcome.text)
+                        if self.history.resolveFailed(item.id, with: final) != nil {
+                            recoveredAny = true
+                            self.appLog.notice("Self-healed saved dictation via \(outcome.provider.rawValue, privacy: .public)")
+                        }
+                    } catch {
+                        let reason = Self.describeError(error)
+                        self.history.updateFailureReason(item.id, reason: reason)
+                        self.appLog.error("Self-heal attempt failed (\(reason, privacy: .public))")
+                        self.retryingIDs.remove(item.id)
+                        break   // Still offline — back off and retry later.
+                    }
+                    self.retryingIDs.remove(item.id)
+                }
+                if recoveredAny {
+                    self.status = "Recovered saved dictation in History"
+                    if self.current == nil && !self.finishing {
+                        self.overlay.showInfo("Recovered saved dictation")
+                    }
+                    delaySeconds = 5
+                } else {
+                    delaySeconds = min(60, max(15, delaySeconds * 2))
+                }
+            }
+            self?.healingTask = nil
+        }
+    }
+
+    private static func describeError(_ error: Error) -> String {
+        if let backup = error as? BackupError {
+            return backup.localizedDescription
+        }
+        if let gemini = error as? GeminiError {
+            switch gemini {
+            case .credentials: return "API key unavailable"
+            case .token(let code): return "Auth token failed (HTTP \(code))"
+            case .protocolFailure: return "Unexpected server response"
+            case .timeout: return "Timed out waiting for Gemini"
+            case .closed: return "Connection closed by server"
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost: return "No internet connection"
+            case NSURLErrorTimedOut: return "Network request timed out"
+            default: return "Network error (\(ns.code))"
+            }
+        }
+        return "Transcription error (\(ns.code))"
+    }
 
     /// The next key, combination, or lone modifier pressed becomes the push-to-talk hotkey. Esc cancels.
     func changeHotkey() {
@@ -591,7 +873,10 @@ private struct MenuContent: View {
     /// The overlay's X or Escape: drop the recording and anything still transcribing.
     func cancel() {
         if let current { stopRecording(); current.discard() }
-        for dictation in finishingDictations { dictation.discard() }
+        for dictation in finishingDictations {
+            if let id = dictation.journalID { history.discardPending(id) }
+            dictation.discard()
+        }
         finishingDictations.removeAll()
         updateBusy()
         overlay.hide()
@@ -599,7 +884,7 @@ private struct MenuContent: View {
     }
 
     /// Fallback: a fresh session fed the whole recording, so a dead stream does not lose the dictation.
-    private static func replay(_ audio: Data, on session: GeminiTranscriber) async throws -> String {
+    private static func replay(_ audio: Data, on session: GeminiTranscriber, policy: FinalizationPolicy? = nil) async throws -> String {
         try await session.connect()
         try await session.begin()
         var offset = 0
@@ -607,10 +892,11 @@ private struct MenuContent: View {
             let end = min(offset + 32_000, audio.count)   // 1 s per message
             try await session.send(pcm: audio.subdata(in: offset..<end)); offset = end
         }
-        return try await session.finish().text
+        return try await session.finish(policy: policy ?? FinalizationPolicy.replay(audioBytes: audio.count)).text
     }
 
-    /// Seconds from release for the live stream to deliver text, then for the replay.
+    /// Seconds before starting the Endgame GPU backup in parallel to race a slow primary response.
+    static let hedgeDelaySeconds = 1.0
     static let streamSeconds = 6.0
     static let replaySeconds = 12.0
 
@@ -717,7 +1003,7 @@ private struct MenuContent: View {
         for tick in 0..<150 {
             let t = Double(tick) * 0.02
             overlay.model.push(Float(max(0, sin(t * 7) * 0.5 + sin(t * 2.3) * 0.4 + 0.2)))
-            if tick == 110 { overlay.model.phase = .transcribing }
+            if tick == 110 { overlay.model.phase = .transcribing("Transcribing…") }
             try? await Task.sleep(for: .milliseconds(20))
         }
         overlay.hide()
@@ -773,6 +1059,110 @@ struct StallWatchdog {
 
 @MainActor private final class DeadlineOnce { var done = false }
 
+/// Local voice activity gate on 16 kHz mono PCM16 (32 kB/s).
+/// Starts paused so silence and stray clicks never stream. Once sustained speech is detected
+/// (4 active 10 ms windows out of 5), emits up to 500 ms of buffered pre-roll and streams normally.
+/// After 3 seconds without sustained speech, pauses streaming and buffers locally until speech resumes.
+struct SpeechGate {
+    static let windowBytes = 320            // 10 ms = 160 Int16 samples
+    static let preRollBytes = 16_000        // 500 ms rolling buffer while paused (exact multiple of windowBytes)
+    static let silencePauseWindows = 300    // 3.0 s without sustained speech before pausing
+    // RMS of 128 in signed PCM16 is about −48 dBFS.
+    private static let energyThreshold: Int64 = 160 * 128 * 128
+
+    private(set) var active = false
+    private(set) var hasSustainedAudio = false
+    private(set) var skippedBytes = 0
+    private var tail = Data()
+    private var preRoll = [UInt8](repeating: 0, count: preRollBytes)
+    private var preRollWrite = 0
+    private var preRollCount = 0
+    private var recentActivity: UInt8 = 0
+    private var quietWindows = 0
+
+    mutating func push(_ pcm: Data) -> (emit: Data, flushNow: Bool) {
+        guard !pcm.isEmpty else { return (Data(), false) }
+        tail.append(pcm)
+        var emitted = Data()
+        var flushNow = false
+        var offset = 0
+        let count = tail.count
+
+        while offset + Self.windowBytes <= count {
+            var energy: Int64 = 0
+            tail.withUnsafeBytes { raw in
+                for i in 0..<160 {
+                    let sample = Int64(raw.loadUnaligned(fromByteOffset: offset + i * 2, as: Int16.self))
+                    energy += sample * sample
+                }
+            }
+            let start = tail.startIndex + offset
+            let window = tail[start..<(start + Self.windowBytes)]
+            offset += Self.windowBytes
+
+            recentActivity = (recentActivity << 1) & 0b11111
+            if energy >= Self.energyThreshold { recentActivity |= 1 }
+            let speech = recentActivity.nonzeroBitCount >= 4
+
+            if active {
+                emitted.append(window)
+                if speech {
+                    quietWindows = 0
+                } else {
+                    quietWindows += 1
+                    if quietWindows >= Self.silencePauseWindows {
+                        active = false
+                        quietWindows = 0
+                        preRollWrite = 0
+                        preRollCount = 0
+                        flushNow = true
+                    }
+                }
+            } else {
+                if preRollCount == Self.preRollBytes {
+                    skippedBytes += Self.windowBytes
+                }
+                window.copyBytes(to: &preRoll[preRollWrite], count: Self.windowBytes)
+                preRollWrite = (preRollWrite + Self.windowBytes) % Self.preRollBytes
+                preRollCount = min(Self.preRollBytes, preRollCount + Self.windowBytes)
+
+                if speech {
+                    active = true
+                    hasSustainedAudio = true
+                    quietWindows = 0
+                    if preRollCount < Self.preRollBytes {
+                        emitted.append(contentsOf: preRoll[0..<preRollCount])
+                    } else {
+                        emitted.append(contentsOf: preRoll[preRollWrite..<Self.preRollBytes])
+                        emitted.append(contentsOf: preRoll[0..<preRollWrite])
+                    }
+                    preRollWrite = 0
+                    preRollCount = 0
+                }
+            }
+        }
+
+        if offset > 0 {
+            tail = Data(tail.dropFirst(offset))
+        }
+        return (emitted, flushNow)
+    }
+
+    mutating func finish() -> Data {
+        defer {
+            tail.removeAll()
+            preRollWrite = 0
+            preRollCount = 0
+        }
+        if active {
+            return tail
+        } else {
+            skippedBytes += preRollCount + tail.count
+            return Data()
+        }
+    }
+}
+
 /// One press-to-release (or press-to-press) recording and its streaming session.
 @MainActor final class Dictation {
     static let streamBatchBytes = 3_200   // 100 ms of 16 kHz mono PCM16
@@ -786,10 +1176,18 @@ struct StallWatchdog {
     private let continuation: AsyncStream<Data>.Continuation
     private var pending = Data()
     private var finishedSending = false
-    /// 16 kHz PCM16 (32 kB/s), kept for replay if streaming fails.
+    /// 16 kHz PCM16 (32 kB/s) of streamed audio only (skipped silence omitted), kept for replay if streaming fails.
     private(set) var audio = Data()
+    private var gate = SpeechGate()
+    var hasSustainedAudio: Bool { gate.hasSustainedAudio }
+    var isStreamingPaused: Bool { !gate.active }
+    var skippedSilenceBytes: Int { gate.skippedBytes }
+
     var peak: Float = 0
     var receivedCallbacks = false
+    var streamBroken = false
+    var journalID: Transcript.ID?
+    var releaseToFinishRequestMS: Double?
     private(set) var cancelled = false
 
     init(preRolled: Bool, options: RecognitionOptions = .init()) {
@@ -800,11 +1198,16 @@ struct StallWatchdog {
 
     func pump(_ pcm: Data, flush: Bool = false) {
         guard !cancelled, !finishedSending else { return }
+        var shouldFlush = flush
         if !pcm.isEmpty {
-            audio.append(pcm)
-            pending.append(pcm)
+            let result = gate.push(pcm)
+            if !result.emit.isEmpty {
+                audio.append(result.emit)
+                pending.append(result.emit)
+            }
+            if result.flushNow { shouldFlush = true }
         }
-        if pending.count >= Self.streamBatchBytes || (flush && !pending.isEmpty) {
+        if pending.count >= Self.streamBatchBytes || (shouldFlush && !pending.isEmpty) {
             continuation.yield(pending)
             pending.removeAll(keepingCapacity: true)
         }
@@ -813,6 +1216,11 @@ struct StallWatchdog {
     func finishSending() {
         guard !finishedSending else { return }
         finishedSending = true
+        let trailing = gate.finish()
+        if !trailing.isEmpty && !cancelled {
+            audio.append(trailing)
+            pending.append(trailing)
+        }
         if !pending.isEmpty && !cancelled {
             continuation.yield(pending)
             pending.removeAll()

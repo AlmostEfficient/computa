@@ -280,11 +280,43 @@ import CaptureRing
     #expect(hints == ["wassup", "Ghostty"])
     #expect(RecognitionOptions().transcriptionConfig["customVocabulary"] == nil)
     let options = RecognitionOptions(hints: hints)
-    #expect(options.transcriptionConfig["customVocabulary"] == hints)
-    #expect(options.transcriptionConfig["languageCodes"] == ["en-US"])
-    #expect(RecognitionOptions(language: .automatic, hints: hints).transcriptionConfig == ["customVocabulary": hints])
+    #expect(options.transcriptionConfig["customVocabulary"] as? [String] == hints)
+    #expect(options.transcriptionConfig["languageCodes"] as? [String] == ["en-US"])
+    #expect(RecognitionOptions(language: .automatic, hints: hints).transcriptionConfig as? [String: [String]] == ["customVocabulary": hints])
     #expect(options.language.accepts("wassup wassup wassup"))
     #expect(options.language.accepts("What's up with the server?"))
+}
+
+@Test func cleanupAddsOnlySmartModeToExistingConfig() throws {
+    for language in [DictationLanguage.english, .automatic] {
+        for hints in [[], ["wassup"]] {
+            var options = RecognitionOptions(language: language, hints: hints)
+            let original = options.transcriptionConfig
+            #expect(original["mode"] == nil)
+            options.cleanup = true
+            let data = try JSONSerialization.data(withJSONObject: options.transcriptionConfig)
+            var request = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(request.removeValue(forKey: "mode") as? String == "SMART")
+            #expect(NSDictionary(dictionary: original).isEqual(to: request))
+        }
+    }
+}
+
+@Test @MainActor func cleanupAppliesToNextRecordingAndStaysWithReplay() async throws {
+    let pool = GeminiWarmPool { _ in try Task.checkCancellation() }
+    let first = await pool.take()
+    pool.options.cleanup = true
+    let dictation = Dictation(preRolled: false, options: pool.options)
+    let second = await pool.take(for: dictation.options)
+    pool.options.cleanup = false
+    let replay = GeminiTranscriber(options: dictation.options)
+    let third = await pool.take()
+    pool.setSuspended(true)
+    #expect(!first.session.options.cleanup)
+    #expect(second.session.options.cleanup)
+    #expect(replay.options.cleanup)
+    #expect(!third.session.options.cleanup)
+    for task in [first.ready, second.ready, third.ready] { try await task.value }
 }
 
 @Test @MainActor func changingHintsRefreshesTheNextSession() async throws {
@@ -299,4 +331,393 @@ import CaptureRing
     #expect(second.session.options.hints == ["wassup"])
     #expect(third.session.options.hints.isEmpty)
     for task in [first.ready, second.ready, third.ready] { try await task.value }
+}
+
+@Test @MainActor func silenceAndSeparatedClicksDoNotStartTranscription() {
+    let dictation = Dictation(preRolled: true)
+    let click = [Int16](repeating: 25000, count: 160).withUnsafeBytes { Data($0) }
+    for _ in 0..<5 {
+        dictation.pump(Data(count: 3200))
+        dictation.pump(click)
+    }
+    dictation.finishSending()
+    #expect(!dictation.hasSustainedAudio)
+}
+
+@Test @MainActor func shortSpeechAcrossUnevenChunksSurvivesOneQuietWindow() {
+    let dictation = Dictation(preRolled: false)
+    let voiced = [Int16](repeating: 500, count: 320).withUnsafeBytes { Data($0) }
+    dictation.pump(voiced.prefix(222))
+    dictation.pump(voiced.dropFirst(222))
+    dictation.pump(Data(count: 320))
+    #expect(!dictation.hasSustainedAudio)
+    dictation.pump(voiced, flush: true)
+    #expect(dictation.hasSustainedAudio)
+}
+
+@Test func emptyTurnRequiresServerEndAndNoWords() {
+    let end: [String: Any] = ["voiceActivity": ["type": "ACTIVITY_END"]]
+    for key in ["interimInputTranscription", "inputTranscription"] {
+        var response = SpeechResponse()
+        #expect(!response.awaitingFirstWordAfterEnd)
+        response.observe(end)
+        response.observe(["serverContent": [key: ["text": " "]]])
+        #expect(response.awaitingFirstWordAfterEnd)
+        response.observe(["serverContent": [key: ["text": "yes"]]])
+        #expect(!response.awaitingFirstWordAfterEnd)
+        response.observe(end)
+        #expect(!response.awaitingFirstWordAfterEnd)
+    }
+}
+
+@Test @MainActor func pureSilenceAndClicksYieldZeroStreamChunks() async {
+    let dictation = Dictation(preRolled: false)
+    let click = [Int16](repeating: 25_000, count: 160).withUnsafeBytes { Data($0) }
+    for _ in 0..<40 {
+        dictation.pump(Data(count: 3_200))
+        dictation.pump(click)
+    }
+    dictation.finishSending()
+    var received: [Data] = []
+    for await part in dictation.chunks { received.append(part) }
+    #expect(!dictation.hasSustainedAudio)
+    #expect(received.isEmpty)
+    #expect(dictation.audio.isEmpty)
+    #expect(dictation.skippedSilenceBytes == 40 * (3_200 + 320))
+}
+
+@Test func speechGateSkipsLeadingSilenceAndKeepsHalfSecondPreRoll() {
+    var gate = SpeechGate()
+    // 2.0 s of quiet tagged windows (amplitude 10, below threshold 128), each uniquely numbered in sample 0.
+    func taggedQuietWindow(_ id: Int16) -> Data {
+        var samples = [Int16](repeating: 0, count: 160)
+        samples[0] = id
+        return samples.withUnsafeBytes { Data($0) }
+    }
+    func speechWindow(_ value: Int16) -> Data {
+        [Int16](repeating: value, count: 160).withUnsafeBytes { Data($0) }
+    }
+
+    var emitted = Data()
+    for i in Int16(1)...Int16(200) {
+        let res = gate.push(taggedQuietWindow(i))
+        #expect(res.emit.isEmpty)
+        #expect(!gate.active)
+    }
+    // 4 active windows trigger speech; pre-roll must hold the last 46 quiet windows (155..200) + 4 speech windows = 50 windows (500 ms).
+    for _ in 0..<4 {
+        emitted.append(gate.push(speechWindow(500)).emit)
+    }
+    #expect(gate.active)
+    #expect(gate.hasSustainedAudio)
+    #expect(emitted.count == SpeechGate.preRollBytes)
+    let firstKeptID = emitted.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: Int16.self) }
+    #expect(firstKeptID == 155)
+    let lastQuietID = emitted.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 45 * 320, as: Int16.self) }
+    #expect(lastQuietID == 200)
+    #expect(gate.skippedBytes == 154 * 320)
+}
+
+@Test @MainActor func silencePauseSkipsExtendedSilenceAndResumesWithPreRollWithoutDuplication() async {
+    let dictation = Dictation(preRolled: false)
+    let speech = [Int16](repeating: 600, count: 160).withUnsafeBytes { Data($0) }      // 10 ms speech
+    let silence = Data(count: 320)                                                     // 10 ms silence
+    let click = [Int16](repeating: 25_000, count: 160).withUnsafeBytes { Data($0) }    // 10 ms click
+
+    // 1) 0.5 s of speech (50 windows)
+    for _ in 0..<50 { dictation.pump(speech) }
+    #expect(dictation.hasSustainedAudio)
+    #expect(!dictation.isStreamingPaused)
+
+    // 2) 6.0 s of silence with isolated clicks every 500 ms — must pause at ~3.0 s and ignore clicks.
+    for i in 0..<600 {
+        dictation.pump(i % 50 == 25 ? click : silence)
+    }
+    #expect(dictation.isStreamingPaused)
+
+    // 3) 0.5 s of resumed speech (50 windows)
+    for _ in 0..<50 { dictation.pump(speech) }
+    #expect(!dictation.isStreamingPaused)
+
+    // 4) 4.0 s of trailing silence — pauses again at ~3.0 s, final 1.0 s skipped when finishing while paused.
+    for _ in 0..<400 { dictation.pump(silence) }
+    #expect(dictation.isStreamingPaused)
+    dictation.finishSending()
+
+    var streamed = Data()
+    for await part in dictation.chunks { streamed.append(part) }
+
+    let totalInputBytes = (50 + 600 + 50 + 400) * 320
+    #expect(streamed == dictation.audio)
+    #expect(dictation.audio.count + dictation.skippedSilenceBytes == totalInputBytes)
+    // Expect roughly 2.5 s skipped from the 6.0 s gap (3.0 s trailing + 0.5 s pre-roll streamed) + ~1.0 s from the 4.0 s tail = ~3.5 s (~112 KB).
+    #expect(dictation.skippedSilenceBytes >= 105_000 && dictation.skippedSilenceBytes <= 118_000)
+}
+
+@Test func briefResumeAfterPauseDoesNotDuplicateAudio() {
+    var gate = SpeechGate()
+    let speech = [Int16](repeating: 600, count: 160).withUnsafeBytes { Data($0) }
+    let silence = Data(count: 320)
+
+    var emitted = Data()
+    for _ in 0..<10 { emitted.append(gate.push(speech).emit) }
+    var pausedAt = -1
+    for i in 0..<320 {
+        let res = gate.push(silence)
+        emitted.append(res.emit)
+        if !gate.active { pausedAt = i; break }
+    }
+    #expect(pausedAt >= 299 && pausedAt <= 305)
+    let beforeResumeBytes = emitted.count
+    // Only 10 silent windows (100 ms) after pause, then 4 speech windows (40 ms).
+    for _ in 0..<10 { emitted.append(gate.push(silence).emit) }
+    for _ in 0..<4 { emitted.append(gate.push(speech).emit) }
+    #expect(gate.active)
+    // Must emit exactly the 14 new windows (10 silent + 4 speech), zero overlap with pre-pause audio!
+    #expect(emitted.count - beforeResumeBytes == 14 * 320)
+    #expect(gate.skippedBytes == 0)
+}
+
+@Test func finalizationPolicyScalesForLongReplaysAndDisablesSilentEmpty() {
+    let shortLive = FinalizationPolicy.live(audioBytes: 32_000)       // 1 s
+    #expect(shortLive.allowSilentEmpty)
+    #expect(shortLive.stallSeconds >= 5.0)
+    #expect(shortLive.maxSeconds >= 15.0)
+
+    let longLive = FinalizationPolicy.live(audioBytes: 1_600_000)     // 50 s
+    #expect(!longLive.allowSilentEmpty)
+    #expect(longLive.maxSeconds >= 25.0)
+
+    let longReplay = FinalizationPolicy.replay(audioBytes: 1_600_000) // 50 s
+    #expect(!longReplay.allowSilentEmpty)
+    #expect(longReplay.stallSeconds >= 10.0)
+    #expect(longReplay.maxSeconds >= 55.0)
+    #expect(FinalizationPolicy.replayDeadlineSeconds(audioBytes: 1_600_000) > longReplay.maxSeconds)
+}
+
+@Test func pcmWaveRoundTrips16kMonoAudio() {
+    let pcm = Data((0..<6_400).map { UInt8($0 & 0xFF) })
+    let wav = PCMWave.encode(pcm16: pcm)
+    #expect(wav.count == pcm.count + PCMWave.headerBytes)
+    #expect(String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
+    #expect(PCMWave.decodePCM16(from: wav) == pcm)
+}
+
+@Test @MainActor func failedRecordingsSurviveRelaunchAndResolveCleanly() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("computa-failed-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("transcripts.jsonl")
+    let history = TranscriptHistory(url: url)
+    let pcm = Data(repeating: 0x3C, count: 64_000)
+
+    let failed = try #require(history.addFailed(audio: pcm, durationSeconds: 50.4, reason: "Timed out"))
+    #expect(failed.isFailed)
+    #expect(failed.preview() == "Failed dictation (50s)")
+    let audioURL = try #require(history.audioURL(for: failed))
+    #expect(FileManager.default.fileExists(atPath: audioURL.path))
+    #expect(try FileManager.default.attributesOfItem(atPath: audioURL.path)[.posixPermissions] as? Int == 0o600)
+    #expect(history.loadAudio(for: failed) == pcm)
+
+    // Survives relaunch and preserves failed item alongside normal entries.
+    let reopened = TranscriptHistory(url: url)
+    #expect(reopened.items == [failed])
+    #expect(reopened.loadAudio(for: failed) == pcm)
+
+    // Resolving replaces the entry in place and removes the WAV file.
+    let resolved = try #require(reopened.resolveFailed(failed.id, with: "Recovered thoughts."))
+    #expect(!resolved.isFailed)
+    #expect(resolved.id == failed.id)
+    #expect(resolved.text == "Recovered thoughts.")
+    #expect(!FileManager.default.fileExists(atPath: audioURL.path))
+    #expect(TranscriptHistory(url: url).items == [resolved])
+
+    // Deleting a failed entry also cleans up its WAV file.
+    let failed2 = try #require(reopened.addFailed(audio: pcm, durationSeconds: 12.0, reason: "Offline"))
+    let audioURL2 = try #require(reopened.audioURL(for: failed2))
+    #expect(FileManager.default.fileExists(atPath: audioURL2.path))
+    reopened.delete(failed2.id)
+    #expect(!FileManager.default.fileExists(atPath: audioURL2.path))
+
+    // Write-ahead pending journal survives relaunch as recoverable, and discardPending cleans up on cancel.
+    let pending = try #require(reopened.beginPending(audio: pcm, durationSeconds: 8.0))
+    #expect(pending.isPending)
+    #expect(reopened.recoverableItems.map(\.id) == [pending.id])
+    let afterCrash = TranscriptHistory(url: url)
+    #expect(afterCrash.recoverableItems.map(\.id) == [pending.id])
+    afterCrash.discardPending(pending.id)
+    #expect(afterCrash.recoverableItems.isEmpty)
+}
+
+@Test func providerHealthCircuitBreakerOpensAndRecovers() {
+    var tracker = ProviderHealthTracker()
+    let t0 = Date()
+    #expect(tracker.isHealthy(.geminiLive, now: t0))
+    tracker.recordFailure(.geminiLive, now: t0)
+    #expect(tracker.isHealthy(.geminiLive, now: t0))
+    tracker.recordFailure(.geminiLive, now: t0)
+    #expect(!tracker.isHealthy(.geminiLive, now: t0.addingTimeInterval(5)))
+    #expect(tracker.isHealthy(.geminiLive, now: t0.addingTimeInterval(ProviderHealthTracker.cooldownSeconds + 1)))
+    tracker.recordFailure(.geminiLive, now: t0)
+    tracker.recordSuccess(.geminiLive, latencyMS: 320)
+    #expect(tracker.isHealthy(.geminiLive, now: t0))
+}
+
+@Test func routerFastPrimaryDoesNotTouchBackup() async throws {
+    let endgameCalled = LockedFlag()
+    let router = TranscriptionRouter(
+        endgame: { _, _ in endgameCalled.set(); return "Backup text" },
+        geminiRest: { _, _ in "Rest text" },
+        geminiReplay: { _, _ in "Replay text" }
+    )
+    let outcome = try await router.transcribe(
+        audio: Data(repeating: 1, count: 32_000),
+        options: RecognitionOptions(),
+        endgameEnabled: true,
+        hedgeDelaySeconds: 0.25,
+        primaryLive: { "Fast primary text." }
+    )
+    #expect(outcome.provider == .geminiLive)
+    #expect(outcome.text == "Fast primary text.")
+    #expect(!outcome.hedged)
+    #expect(!endgameCalled.get())
+}
+
+@Test func routerRacesEndgameWhenPrimaryLagsAndCancelsPrimary() async throws {
+    let primaryCancelled = LockedFlag()
+    let router = TranscriptionRouter(
+        endgame: { _, _ in
+            try await Task.sleep(for: .milliseconds(20))
+            return "Endgame won the race."
+        },
+        geminiRest: { _, _ in "Rest text" },
+        geminiReplay: { _, _ in "Replay text" }
+    )
+    let outcome = try await router.transcribe(
+        audio: Data(repeating: 1, count: 64_000),
+        options: RecognitionOptions(),
+        endgameEnabled: true,
+        hedgeDelaySeconds: 0.08,
+        primaryLive: {
+            try await Task.sleep(for: .seconds(5))
+            return "Too slow."
+        },
+        onCancelPrimary: { primaryCancelled.set() }
+    )
+    #expect(outcome.provider == .endgame)
+    #expect(outcome.text == "Endgame won the race.")
+    #expect(outcome.hedged)
+    #expect(outcome.fallback)
+    #expect(primaryCancelled.get())
+}
+
+@Test func routerFailsOverImmediatelyWhenPrimaryErrorsAndCascadesToRest() async throws {
+    let router = TranscriptionRouter(
+        endgame: { _, _ in throw BackupError.httpStatus(provider: .endgame, status: 503) },
+        geminiRest: { _, _ in "Recovered by Gemini REST." },
+        geminiReplay: { _, _ in "Replay text" }
+    )
+    let started = ContinuousClock.now
+    let outcome = try await router.transcribe(
+        audio: Data(repeating: 1, count: 64_000),
+        options: RecognitionOptions(),
+        endgameEnabled: true,
+        hedgeDelaySeconds: 2.0,   // Must NOT wait 2s when primary fails immediately!
+        primaryLive: { throw GeminiError.closed }
+    )
+    let elapsed = started.duration(to: .now)
+    #expect(outcome.provider == .geminiRest)
+    #expect(outcome.text == "Recovered by Gemini REST.")
+    #expect(elapsed < .seconds(1))
+}
+
+@Test func routerSkipsPrimaryAfterConsecutiveFailures() async throws {
+    let primaryCalls = LockedCounter()
+    let router = TranscriptionRouter(
+        endgame: { _, _ in "Endgame direct." },
+        geminiRest: { _, _ in "Rest" },
+        geminiReplay: { _, _ in "Replay" }
+    )
+    for _ in 0..<2 {
+        _ = try await router.transcribe(
+            audio: Data(repeating: 1, count: 32_000),
+            options: RecognitionOptions(),
+            endgameEnabled: true,
+            hedgeDelaySeconds: 1.0,
+            primaryLive: {
+                primaryCalls.increment()
+                throw GeminiError.closed
+            }
+        )
+    }
+    #expect(primaryCalls.get() == 2)
+    // 3rd call must bypass primary completely while in circuit-breaker cooldown!
+    let third = try await router.transcribe(
+        audio: Data(repeating: 1, count: 32_000),
+        options: RecognitionOptions(),
+        endgameEnabled: true,
+        hedgeDelaySeconds: 1.0,
+        primaryLive: {
+            primaryCalls.increment()
+            return "Should not be called"
+        }
+    )
+    #expect(third.provider == .endgame)
+    #expect(!third.hedged)
+    #expect(primaryCalls.get() == 2)
+}
+
+@Test func routerRunsCleanlyWithoutEndgameWhenEndgameIsDown() async throws {
+    let endgameCalls = LockedCounter()
+    let router = TranscriptionRouter(
+        endgame: { _, _ in
+            endgameCalls.increment()
+            throw BackupError.httpStatus(provider: .endgame, status: 503)
+        },
+        geminiRest: { _, _ in "Cloud REST recovered cleanly." },
+        geminiReplay: { _, _ in "Replay text" }
+    )
+    await router.markEndgameUnavailable()
+
+    // Happy path: fast Gemini Live works with zero Endgame calls.
+    let fast = try await router.transcribe(
+        audio: Data(repeating: 1, count: 32_000),
+        options: RecognitionOptions(),
+        endgameEnabled: true,
+        hedgeDelaySeconds: 0.05,
+        cloudHedgeDelaySeconds: 0.25,
+        primaryLive: { "Direct cloud success." }
+    )
+    #expect(fast.provider == .geminiLive)
+    #expect(!fast.hedged)
+    #expect(endgameCalls.get() == 0)
+
+    // Lagging primary with Endgame down: races Gemini REST instead, still zero Endgame calls!
+    let lagged = try await router.transcribe(
+        audio: Data(repeating: 1, count: 64_000),
+        options: RecognitionOptions(),
+        endgameEnabled: true,
+        hedgeDelaySeconds: 0.05,
+        cloudHedgeDelaySeconds: 0.05,
+        primaryLive: {
+            try await Task.sleep(for: .seconds(5))
+            return "Too slow"
+        }
+    )
+    #expect(lagged.provider == .geminiRest)
+    #expect(lagged.hedged)
+    #expect(endgameCalls.get() == 0)
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func increment() { lock.lock(); value += 1; lock.unlock() }
+    func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
 }

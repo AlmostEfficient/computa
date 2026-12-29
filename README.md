@@ -24,6 +24,14 @@ Computa pastes into the frontmost app and restores the clipboard unless it chang
 
 Choose **Visualizer** in the main window to [preview Midnight, Bloom and Mist](docs/visualizer.jpg). The menu also lets you switch styles.
 
+## Dictation cleanup
+
+Turn on **Clean up dictation** in the menu or under **Dictation** to have Gemini remove fillers, smooth out false starts and follow spoken corrections. For example, “Um, meet me Tuesday, no, Wednesday” can become “Meet me Wednesday.” Cleanup can also change formatting and remove deliberate repetitions. It defaults to off and takes effect on the next recording.
+
+Computa requests [Gemini SMART mode](https://aistudio.google.com/api-reference/live#AudioTranscriptionConfig) on the existing transcription stream. Cleanup adds no separate request, local model or audio buffer. History stores only the final text.
+
+See the [cleanup benchmark](bench/cleanup-results.md) for timing, memory and examples.
+
 ## Language
 
 Computa defaults to English. It asks Gemini for English and skips results containing non-Latin letters or detected with high confidence as another language. Short guesses in Latin letters can still slip through. Turn on **Multilingual dictation** in the menu or under **Dictation** for automatic detection starting with the next recording.
